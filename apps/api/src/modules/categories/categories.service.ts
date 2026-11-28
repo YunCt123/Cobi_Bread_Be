@@ -23,18 +23,18 @@ function formatCategory(cat: any, lang: string = 'vi') {
   return {
     ...cat,
     displayName: isEn && cat.nameEn ? cat.nameEn : cat.name,
-    ...(cat.children && {
-      children: cat.children.map((child: any) => formatCategory(child, lang)),
-    }),
     ...(cat.products && {
-      products: cat.products.map((p: any) => ({
-        ...p,
-        displayName: isEn && p.nameEn ? p.nameEn : p.name,
-        displayDescription:
-          isEn && p.descriptionEn ? p.descriptionEn : (p.description ?? null),
-        displayIngredients:
-          isEn && p.ingredientsEn ? p.ingredientsEn : p.ingredients,
-      })),
+      products: cat.products.map((p: any) => {
+        const { quantity: _quantity, ...productRest } = p;
+        return {
+          ...productRest,
+          displayName: isEn && p.nameEn ? p.nameEn : p.name,
+          displayDescription:
+            isEn && p.descriptionEn ? p.descriptionEn : (p.description ?? null),
+          displayIngredients:
+            isEn && p.ingredientsEn ? p.ingredientsEn : p.ingredients,
+        };
+      }),
     }),
   };
 }
@@ -49,9 +49,6 @@ export class CategoriesService {
         displayOrder: 'asc',
       },
       include: {
-        children: {
-          orderBy: { displayOrder: 'asc' },
-        },
         _count: {
           select: { products: true },
         },
@@ -65,8 +62,6 @@ export class CategoriesService {
     const category = await this.prisma.category.findUnique({
       where: { id },
       include: {
-        children: true,
-        parent: true,
         products: {
           where: { isActive: true },
         },
@@ -81,7 +76,9 @@ export class CategoriesService {
   }
 
   async create(dto: CreateCategoryDto) {
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : slugify(dto.name);
+    const slug = dto.slug?.trim()
+      ? dto.slug.trim().toLowerCase()
+      : slugify(dto.name);
 
     const existing = await this.prisma.category.findUnique({
       where: { slug },
@@ -96,7 +93,6 @@ export class CategoriesService {
         name: dto.name.trim(),
         nameEn: dto.nameEn?.trim() || null,
         slug,
-        parentId: dto.parentId ?? null,
         displayOrder: dto.displayOrder ?? 0,
       },
     });
@@ -111,7 +107,7 @@ export class CategoriesService {
       throw new NotFoundException(`Không tìm thấy danh mục với ID: ${id}`);
     }
 
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : undefined;
+    const slug = dto.slug?.trim() ? dto.slug.trim().toLowerCase() : undefined;
 
     if (slug && slug !== existing.slug) {
       const duplicate = await this.prisma.category.findUnique({
@@ -128,8 +124,9 @@ export class CategoriesService {
         ...(dto.name && { name: dto.name.trim() }),
         ...(dto.nameEn !== undefined && { nameEn: dto.nameEn?.trim() || null }),
         ...(slug && { slug }),
-        ...(dto.parentId !== undefined && { parentId: dto.parentId }),
-        ...(dto.displayOrder !== undefined && { displayOrder: dto.displayOrder }),
+        ...(dto.displayOrder !== undefined && {
+          displayOrder: dto.displayOrder,
+        }),
       },
     });
   }
@@ -139,7 +136,7 @@ export class CategoriesService {
       where: { id },
       include: {
         _count: {
-          select: { products: true, children: true },
+          select: { products: true },
         },
       },
     });
@@ -151,12 +148,6 @@ export class CategoriesService {
     if (existing._count.products > 0) {
       throw new ConflictException(
         `Không thể xóa danh mục đang chứa ${existing._count.products} sản phẩm`,
-      );
-    }
-
-    if (existing._count.children > 0) {
-      throw new ConflictException(
-        `Không thể xóa danh mục đang có ${existing._count.children} danh mục con`,
       );
     }
 

@@ -86,17 +86,14 @@ model User {
 }
 
 model Category {
-  id           String     @id @default(uuid())
+  id           String    @id @default(uuid())
   name         String
-  nameEn       String?    @map("name_en")
-  slug         String     @unique
-  parentId     String?    @map("parent_id")
-  parent       Category?  @relation("CategoryHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
-  children     Category[] @relation("CategoryHierarchy")
-  displayOrder Int        @default(0) @map("display_order")
+  nameEn       String?   @map("name_en")
+  slug         String    @unique
+  displayOrder Int       @default(0) @map("display_order")
   products     Product[]
-  createdAt    DateTime   @default(now()) @map("created_at")
-  updatedAt    DateTime   @updatedAt @map("updated_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
 
   @@map("categories")
 }
@@ -110,6 +107,7 @@ model Product {
   categoryId           String           @map("category_id")
   category             Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   price                Int
+  quantity             Int              @default(0)
   netWeightG           Int              @map("net_weight_g")
   storageType          StorageType      @map("storage_type")
   shelfLifeFrozenDays  Int?             @map("shelf_life_frozen_days")
@@ -157,8 +155,8 @@ model Order {
   orderCode       String        @unique @map("order_code")
   userId          String?       @map("user_id")
   user            User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
-  branchId        String        @map("branch_id")
-  branch          Branch        @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  branchId        String?       @map("branch_id")
+  branch          Branch?       @relation(fields: [branchId], references: [id], onDelete: Restrict)
   status          OrderStatus   @default(PENDING)
   paymentMethod   PaymentMethod @map("payment_method")
   paymentStatus   PaymentStatus @default(UNPAID) @map("payment_status")

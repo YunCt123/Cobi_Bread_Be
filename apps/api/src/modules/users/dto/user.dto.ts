@@ -11,6 +11,7 @@ import {
   Max,
   Min,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { Role } from '@prisma/client';
@@ -44,16 +45,16 @@ export class QueryUsersDto {
   limit?: number = 20;
 }
 
-export class CreateManagerDto {
+export class CreateUserDto {
   @ApiProperty({ example: 'manager.hanoi@cobibread.com' })
   @IsEmail({}, { message: 'Email không hợp lệ' })
   @IsNotEmpty({ message: 'Email không được để trống' })
   email!: string;
 
   @ApiPropertyOptional({ example: '123456', minLength: 6 })
+  @ValidateIf((_, value) => value !== undefined && value !== null && value !== '')
   @IsString()
   @MinLength(6, { message: 'Mật khẩu phải có ít nhất 6 ký tự' })
-  @IsOptional()
   password?: string;
 
   @ApiProperty({ example: 'Quản lý AEON Hà Đông' })
@@ -62,9 +63,56 @@ export class CreateManagerDto {
   fullName!: string;
 
   @ApiPropertyOptional({ example: '0903456789' })
+  @ValidateIf((_, value) => value !== undefined && value !== null)
   @IsString()
+  phone?: string | null;
+
+  @ApiPropertyOptional({
+    enum: Role,
+    default: Role.BRANCH_MANAGER,
+    example: Role.BRANCH_MANAGER,
+  })
+  @IsEnum(Role, {
+    message: 'role phải là ADMIN, BRANCH_MANAGER hoặc CUSTOMER',
+  })
   @IsOptional()
-  phone?: string;
+  role?: Role;
+
+  @ApiPropertyOptional({
+    example: '06aa753f-4daa-40c7-b67c-9106e47ec43e',
+    nullable: true,
+  })
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsString()
+  branchId?: string | null;
+
+  @ApiPropertyOptional({ example: true, default: true })
+  @IsBoolean()
+  @IsOptional()
+  isActive?: boolean;
+}
+
+export class CreateManagerDto {
+  @ApiProperty({ example: 'manager.hanoi@cobibread.com' })
+  @IsEmail({}, { message: 'Email không hợp lệ' })
+  @IsNotEmpty({ message: 'Email không được để trống' })
+  email!: string;
+
+  @ApiPropertyOptional({ example: '123456', minLength: 6 })
+  @ValidateIf((_, value) => value !== undefined && value !== null && value !== '')
+  @IsString()
+  @MinLength(6, { message: 'Mật khẩu phải có ít nhất 6 ký tự' })
+  password?: string;
+
+  @ApiProperty({ example: 'Quản lý AEON Hà Đông' })
+  @IsString()
+  @IsNotEmpty({ message: 'Họ tên không được để trống' })
+  fullName!: string;
+
+  @ApiPropertyOptional({ example: '0903456789' })
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsString()
+  phone?: string | null;
 
   @ApiProperty({ example: '06aa753f-4daa-40c7-b67c-9106e47ec43e' })
   @IsString()
@@ -92,9 +140,9 @@ export class UpdateProfileDto {
   fullName?: string;
 
   @ApiPropertyOptional({ example: '0909888777' })
+  @ValidateIf((_, value) => value !== undefined && value !== null)
   @IsString()
-  @IsOptional()
-  phone?: string;
+  phone?: string | null;
 
   @ApiPropertyOptional({
     example: [

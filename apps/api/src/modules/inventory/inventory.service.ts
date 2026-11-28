@@ -58,15 +58,18 @@ export class InventoryService {
           select: {
             id: true,
             name: true,
+            nameEn: true,
             sku: true,
             storageType: true,
             price: true,
+            quantity: true,
           },
         },
         branch: {
           select: {
             id: true,
             name: true,
+            nameEn: true,
             city: true,
           },
         },
@@ -79,27 +82,50 @@ export class InventoryService {
     userRole: Role,
     userBranchId?: string | null,
   ) {
-    let targetBranchId = dto.branchId;
+    let targetBranchId = dto.branchId?.trim();
     if (userRole === Role.BRANCH_MANAGER) {
-      targetBranchId = userBranchId ?? undefined;
+      if (!userBranchId) {
+        throw new ForbiddenException('Quản lý chưa được gán vào chi nhánh');
+      }
+      if (targetBranchId && targetBranchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền nhập lô hàng cho chi nhánh của mình',
+        );
+      }
+      targetBranchId = userBranchId;
     }
 
     if (!targetBranchId) {
       throw new BadRequestException('branchId là bắt buộc');
     }
 
-    const branch = await this.prisma.branch.findUnique({
-      where: { id: targetBranchId },
-    });
-    if (!branch) {
-      throw new NotFoundException(`Không tìm thấy chi nhánh với ID: ${targetBranchId}`);
+    const manufacturedAt = new Date(dto.manufacturedAt);
+    const expiresAt = new Date(dto.expiresAt);
+    if (expiresAt <= manufacturedAt) {
+      throw new BadRequestException(
+        'Hạn sử dụng (expiresAt) phải lớn hơn ngày sản xuất (manufacturedAt)',
+      );
     }
 
-    const product = await this.prisma.product.findUnique({
-      where: { id: dto.productId },
-    });
+    const [branch, product] = await Promise.all([
+      this.prisma.branch.findUnique({
+        where: { id: targetBranchId },
+      }),
+      this.prisma.product.findUnique({
+        where: { id: dto.productId },
+      }),
+    ]);
+
+    if (!branch) {
+      throw new NotFoundException(
+        `Không tìm thấy chi nhánh với ID: ${targetBranchId}`,
+      );
+    }
+
     if (!product) {
-      throw new NotFoundException(`Không tìm thấy sản phẩm với ID: ${dto.productId}`);
+      throw new NotFoundException(
+        `Không tìm thấy sản phẩm với ID: ${dto.productId}`,
+      );
     }
 
     return this.prisma.inventoryBatch.create({
@@ -108,8 +134,8 @@ export class InventoryService {
         productId: dto.productId,
         batchCode: dto.batchCode.trim(),
         quantity: dto.quantity,
-        manufacturedAt: new Date(dto.manufacturedAt),
-        expiresAt: new Date(dto.expiresAt),
+        manufacturedAt,
+        expiresAt,
       },
       include: {
         product: true,
@@ -131,9 +157,25 @@ export class InventoryService {
       throw new NotFoundException(`Không tìm thấy lô hàng với ID: ${id}`);
     }
 
-    if (userRole === Role.BRANCH_MANAGER && existing.branchId !== userBranchId) {
+    if (
+      userRole === Role.BRANCH_MANAGER &&
+      existing.branchId !== userBranchId
+    ) {
       throw new ForbiddenException(
         'Bạn chỉ có quyền cập nhật lô hàng thuộc chi nhánh của mình',
+      );
+    }
+
+    const nextManufacturedAt = dto.manufacturedAt
+      ? new Date(dto.manufacturedAt)
+      : existing.manufacturedAt;
+    const nextExpiresAt = dto.expiresAt
+      ? new Date(dto.expiresAt)
+      : existing.expiresAt;
+
+    if (nextExpiresAt <= nextManufacturedAt) {
+      throw new BadRequestException(
+        'Hạn sử dụng (expiresAt) phải lớn hơn ngày sản xuất (manufacturedAt)',
       );
     }
 
@@ -141,14 +183,45 @@ export class InventoryService {
       where: { id },
       data: {
         ...(dto.quantity !== undefined && { quantity: dto.quantity }),
-        ...(dto.manufacturedAt && { manufacturedAt: new Date(dto.manufacturedAt) }),
-        ...(dto.expiresAt && { expiresAt: new Date(dto.expiresAt) }),
+        ...(dto.manufacturedAt && { manufacturedAt: nextManufacturedAt }),
+        ...(dto.expiresAt && { expiresAt: nextExpiresAt }),
       },
       include: {
         product: true,
         branch: true,
       },
     });
+  }
+
+  async removeBatch(
+    id: string,
+    userRole: Role,
+    userBranchId?: string | null,
+  ) {
+    const existing = await this.prisma.inventoryBatch.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Không tìm thấy lô hàng với ID: ${id}`);
+    }
+
+    if (
+      userRole === Role.BRANCH_MANAGER &&
+      existing.branchId !== userBranchId
+    ) {
+      throw new ForbiddenException(
+        'Bạn chỉ có quyền xóa lô hàng thuộc chi nhánh của mình',
+      );
+    }
+
+    await this.prisma.inventoryBatch.delete({
+      where: { id },
+    });
+
+    return {
+      deleted: true,
+      id,
+    };
   }
 
   async getAvailability(query: AvailabilityQueryDto) {
@@ -160,10 +233,14 @@ export class InventoryService {
     ]);
 
     if (!branch) {
-      throw new NotFoundException(`Không tìm thấy chi nhánh với ID: ${branchId}`);
+      throw new NotFoundException(
+        `Không tìm thấy chi nhánh với ID: ${branchId}`,
+      );
     }
     if (!product) {
-      throw new NotFoundException(`Không tìm thấy sản phẩm với ID: ${productId}`);
+      throw new NotFoundException(
+        `Không tìm thấy sản phẩm với ID: ${productId}`,
+      );
     }
 
     const now = new Date();
@@ -185,6 +262,7 @@ export class InventoryService {
       productId,
       productName: product.name,
       sku: product.sku,
+      productQuantity: product.quantity,
       totalAvailable,
       batchesCount: batches.length,
       earliestExpiry: batches[0]?.expiresAt ?? null,

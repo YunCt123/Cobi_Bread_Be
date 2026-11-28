@@ -15,6 +15,7 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
+import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
 
 @Injectable()
 export class OrdersService {
@@ -22,12 +23,18 @@ export class OrdersService {
 
   async createOrder(dto: CreateOrderDto, userId?: string | null) {
     return this.prisma.$transaction(async (tx) => {
-      // 1. Kiểm tra Chi nhánh
-      const branch = await tx.branch.findUnique({
-        where: { id: dto.branchId },
-      });
-      if (!branch) {
-        throw new NotFoundException(`Chi nhánh với ID '${dto.branchId}' không tồn tại`);
+      const normalizedBranchId = dto.branchId?.trim() || null;
+
+      // 1. Nếu client có chọn chi nhánh trước thì kiểm tra chi nhánh tồn tại
+      if (normalizedBranchId) {
+        const branch = await tx.branch.findUnique({
+          where: { id: normalizedBranchId },
+        });
+        if (!branch) {
+          throw new NotFoundException(
+            `Chi nhánh với ID '${normalizedBranchId}' không tồn tại`,
+          );
+        }
       }
 
       // 2. Gộp số lượng nếu client gửi trùng productId
@@ -39,14 +46,12 @@ export class OrdersService {
 
       const orderItemsToCreate: Array<{
         productId: string;
-        batchId: string;
+        batchId: null;
         quantity: number;
         unitPrice: number;
       }> = [];
 
-      const now = new Date();
-
-      // 3. Phân bổ tồn kho theo nguyên tắc FEFO cho từng sản phẩm
+      // 3. Kiểm tra sản phẩm tồn tại & đang mở bán (KHÔNG trừ/chặn kho ở bước đặt hàng Storefront)
       for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
         const product = await tx.product.findUnique({
           where: { id: productId },
@@ -58,53 +63,12 @@ export class OrdersService {
           );
         }
 
-        // Tìm tất cả các lô còn hàng và chưa hết hạn, sắp xếp hạn dùng tăng dần (FEFO)
-        const availableBatches = await tx.inventoryBatch.findMany({
-          where: {
-            branchId: dto.branchId,
-            productId,
-            quantity: { gt: 0 },
-            expiresAt: { gt: now },
-          },
-          orderBy: {
-            expiresAt: 'asc', // First Expired, First Out
-          },
+        orderItemsToCreate.push({
+          productId,
+          batchId: null,
+          quantity: requestedQuantity,
+          unitPrice: product.price,
         });
-
-        const totalAvailable = availableBatches.reduce(
-          (sum, b) => sum + b.quantity,
-          0,
-        );
-
-        if (totalAvailable < requestedQuantity) {
-          throw new BadRequestException(
-            `Sản phẩm '${product.name}' tại chi nhánh '${branch.name}' không đủ số lượng (Yêu cầu: ${requestedQuantity}, Tồn khả dụng: ${totalAvailable})`,
-          );
-        }
-
-        // Trừ tồn kho tuần tự theo lô hết hạn sớm nhất
-        let remainingNeeded = requestedQuantity;
-        for (const batch of availableBatches) {
-          if (remainingNeeded <= 0) break;
-
-          const deductAmount = Math.min(batch.quantity, remainingNeeded);
-
-          await tx.inventoryBatch.update({
-            where: { id: batch.id },
-            data: {
-              quantity: { decrement: deductAmount },
-            },
-          });
-
-          orderItemsToCreate.push({
-            productId,
-            batchId: batch.id,
-            quantity: deductAmount,
-            unitPrice: product.price,
-          });
-
-          remainingNeeded -= deductAmount;
-        }
       }
 
       // 4. Tính tổng tiền thực tế từ giá sản phẩm trong CSDL
@@ -114,16 +78,17 @@ export class OrdersService {
       );
 
       // 5. Tạo mã đơn hàng dạng CB-YYYYMMDD-XXXX
+      const now = new Date();
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
       const randomSuffix = Math.floor(1000 + Math.random() * 9000);
       const orderCode = `CB-${dateStr}-${randomSuffix}`;
 
-      // 6. Lưu đơn hàng và các order item
-      const order = await tx.order.create({
+      // 6. Lưu đơn hàng với status PENDING (tồn kho sẽ được kiểm tra & trừ khi Admin/Manager xác nhận đơn)
+      return tx.order.create({
         data: {
           orderCode,
           userId: userId ?? null,
-          branchId: dto.branchId,
+          branchId: normalizedBranchId,
           status: OrderStatus.PENDING,
           paymentMethod: dto.paymentMethod,
           paymentStatus: PaymentStatus.UNPAID,
@@ -142,6 +107,7 @@ export class OrdersService {
                 select: {
                   id: true,
                   name: true,
+                  nameEn: true,
                   sku: true,
                   price: true,
                 },
@@ -159,14 +125,13 @@ export class OrdersService {
             select: {
               id: true,
               name: true,
+              nameEn: true,
               address: true,
               city: true,
             },
           },
         },
       });
-
-      return order;
     });
   }
 
@@ -181,6 +146,7 @@ export class OrdersService {
               select: {
                 id: true,
                 name: true,
+                nameEn: true,
                 sku: true,
                 price: true,
                 images: true,
@@ -199,6 +165,7 @@ export class OrdersService {
           select: {
             id: true,
             name: true,
+            nameEn: true,
             city: true,
           },
         },
@@ -217,7 +184,14 @@ export class OrdersService {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
       }
-      where.branchId = userBranchId;
+      if (query.unassignedOnly) {
+        where.branchId = null;
+      } else {
+        // Cho phép Quản lý chi nhánh xem đơn của chi nhánh mình VÀ các đơn mới chưa gán chi nhánh (null)
+        where.OR = [{ branchId: userBranchId }, { branchId: null }];
+      }
+    } else if (query.unassignedOnly) {
+      where.branchId = null;
     } else if (query.branchId) {
       where.branchId = query.branchId;
     }
@@ -236,6 +210,7 @@ export class OrdersService {
               select: {
                 id: true,
                 name: true,
+                nameEn: true,
                 sku: true,
                 price: true,
               },
@@ -253,6 +228,7 @@ export class OrdersService {
           select: {
             id: true,
             name: true,
+            nameEn: true,
             city: true,
           },
         },
@@ -267,7 +243,12 @@ export class OrdersService {
     });
   }
 
-  async findOne(id: string, userRole: Role, userId: string, userBranchId?: string | null) {
+  async findOne(
+    id: string,
+    userRole: Role,
+    userId: string,
+    userBranchId?: string | null,
+  ) {
     const order = await this.prisma.order.findUnique({
       where: { id },
       include: {
@@ -296,11 +277,92 @@ export class OrdersService {
       throw new ForbiddenException('Không có quyền xem đơn hàng này');
     }
 
-    if (userRole === Role.BRANCH_MANAGER && order.branchId !== userBranchId) {
-      throw new ForbiddenException('Chỉ có quyền xem đơn hàng thuộc chi nhánh mình');
+    if (
+      userRole === Role.BRANCH_MANAGER &&
+      order.branchId !== null &&
+      order.branchId !== userBranchId
+    ) {
+      throw new ForbiddenException(
+        'Chỉ có quyền xem đơn hàng thuộc chi nhánh mình hoặc đơn chưa gán chi nhánh',
+      );
     }
 
     return order;
+  }
+
+  async assignBranch(
+    id: string,
+    dto: AssignOrderBranchDto,
+    userRole: Role,
+    userBranchId?: string | null,
+  ) {
+    let targetBranchId = dto.branchId?.trim();
+
+    if (userRole === Role.BRANCH_MANAGER) {
+      if (!userBranchId) {
+        throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
+      }
+      if (targetBranchId && targetBranchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có thể nhận/gán đơn hàng cho chi nhánh của mình',
+        );
+      }
+      targetBranchId = userBranchId;
+    }
+
+    if (!targetBranchId) {
+      throw new BadRequestException('branchId là bắt buộc');
+    }
+
+    const [order, branch] = await Promise.all([
+      this.prisma.order.findUnique({ where: { id } }),
+      this.prisma.branch.findUnique({ where: { id: targetBranchId } }),
+    ]);
+
+    if (!order) {
+      throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${id}`);
+    }
+
+    if (!branch) {
+      throw new NotFoundException(
+        `Không tìm thấy chi nhánh với ID: ${targetBranchId}`,
+      );
+    }
+
+    if (
+      userRole === Role.BRANCH_MANAGER &&
+      order.branchId !== null &&
+      order.branchId !== userBranchId
+    ) {
+      throw new ForbiddenException(
+        'Đơn hàng đã được gán cho chi nhánh khác',
+      );
+    }
+
+    if (
+      order.status === OrderStatus.CANCELLED ||
+      order.status === OrderStatus.DELIVERED
+    ) {
+      throw new BadRequestException(
+        `Không thể gán chi nhánh cho đơn hàng đang ở trạng thái ${order.status}`,
+      );
+    }
+
+    return this.prisma.order.update({
+      where: { id },
+      data: {
+        branchId: targetBranchId,
+      },
+      include: {
+        items: {
+          include: {
+            product: true,
+            batch: true,
+          },
+        },
+        branch: true,
+      },
+    });
   }
 
   async updateStatus(
@@ -322,7 +384,9 @@ export class OrdersService {
     // Kiểm tra quyền hạn
     if (userRole === Role.CUSTOMER) {
       if (order.userId !== userId) {
-        throw new ForbiddenException('Bạn không có quyền thao tác trên đơn hàng này');
+        throw new ForbiddenException(
+          'Bạn không có quyền thao tác trên đơn hàng này',
+        );
       }
       if (dto.status !== OrderStatus.CANCELLED) {
         throw new ForbiddenException('Khách hàng chỉ có quyền yêu cầu hủy đơn');
@@ -333,20 +397,134 @@ export class OrdersService {
         );
       }
     } else if (userRole === Role.BRANCH_MANAGER) {
-      if (order.branchId !== userBranchId) {
+      if (!userBranchId) {
+        throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
+      }
+      if (order.branchId !== null && order.branchId !== userBranchId) {
         throw new ForbiddenException(
           'Bạn chỉ có quyền quản lý đơn hàng thuộc chi nhánh của mình',
         );
       }
     }
 
-    // Thực hiện cập nhật trạng thái và hoàn tồn kho nếu hủy đơn trong Transaction
+    const effectiveBranchId =
+      order.branchId ??
+      (userRole === Role.BRANCH_MANAGER ? userBranchId ?? null : null);
+
+    const isPendingBefore =
+      order.status === OrderStatus.PENDING || order.status === OrderStatus.PAID;
+    const isConfirming =
+      isPendingBefore &&
+      dto.status !== OrderStatus.PENDING &&
+      dto.status !== OrderStatus.PAID &&
+      dto.status !== OrderStatus.CANCELLED;
+
+    const isCancellingConfirmed =
+      dto.status === OrderStatus.CANCELLED &&
+      !isPendingBefore &&
+      order.status !== OrderStatus.CANCELLED;
+
     return this.prisma.$transaction(async (tx) => {
-      // Nếu hủy đơn và đơn chưa từng bị hủy trước đó -> Hoàn lại tồn kho vào đúng lô hàng ban đầu
-      if (
-        dto.status === OrderStatus.CANCELLED &&
-        order.status !== OrderStatus.CANCELLED
-      ) {
+      const now = new Date();
+
+      // 1. Khi Admin/Manager xác nhận đơn từ PENDING -> kiểm tra & trừ tồn kho (InventoryBatch FEFO hoặc Product.quantity)
+      if (isConfirming) {
+        for (const item of order.items) {
+          const product = await tx.product.findUnique({
+            where: { id: item.productId },
+          });
+
+          if (!product) {
+            throw new NotFoundException(
+              `Không tìm thấy sản phẩm với ID '${item.productId}'`,
+            );
+          }
+
+          let deductedViaBatches = false;
+
+          if (effectiveBranchId) {
+            const availableBatches = await tx.inventoryBatch.findMany({
+              where: {
+                branchId: effectiveBranchId,
+                productId: item.productId,
+                quantity: { gt: 0 },
+                expiresAt: { gt: now },
+              },
+              orderBy: { expiresAt: 'asc' },
+            });
+
+            const totalBatchQty = availableBatches.reduce(
+              (sum, b) => sum + b.quantity,
+              0,
+            );
+
+            if (totalBatchQty >= item.quantity) {
+              deductedViaBatches = true;
+              let remaining = item.quantity;
+
+              for (let i = 0; i < availableBatches.length; i++) {
+                if (remaining <= 0) break;
+                const batch = availableBatches[i];
+                const deductAmount = Math.min(batch.quantity, remaining);
+
+                await tx.inventoryBatch.update({
+                  where: { id: batch.id },
+                  data: { quantity: { decrement: deductAmount } },
+                });
+
+                if (i === 0) {
+                  await tx.orderItem.update({
+                    where: { id: item.id },
+                    data: {
+                      batchId: batch.id,
+                      quantity: deductAmount,
+                    },
+                  });
+                } else {
+                  await tx.orderItem.create({
+                    data: {
+                      orderId: order.id,
+                      productId: item.productId,
+                      batchId: batch.id,
+                      quantity: deductAmount,
+                      unitPrice: item.unitPrice,
+                    },
+                  });
+                }
+
+                remaining -= deductAmount;
+              }
+
+              if (product.quantity > 0) {
+                await tx.product.update({
+                  where: { id: product.id },
+                  data: {
+                    quantity: Math.max(0, product.quantity - item.quantity),
+                  },
+                });
+              }
+            }
+          }
+
+          if (!deductedViaBatches) {
+            if (product.quantity < item.quantity) {
+              throw new BadRequestException(
+                `Sản phẩm '${product.name}' không đủ số lượng tồn kho để xác nhận đơn (Yêu cầu: ${item.quantity}, Tồn kho hiện tại: ${product.quantity})`,
+              );
+            }
+
+            await tx.product.update({
+              where: { id: product.id },
+              data: {
+                quantity: { decrement: item.quantity },
+              },
+            });
+          }
+        }
+      }
+
+      // 2. Khi hủy đơn ĐÃ XÁC NHẬN -> hoàn lại tồn kho (cả batch nếu có và Product.quantity)
+      if (isCancellingConfirmed) {
         for (const item of order.items) {
           if (item.batchId) {
             await tx.inventoryBatch.update({
@@ -356,10 +534,16 @@ export class OrdersService {
               },
             });
           }
+          await tx.product.update({
+            where: { id: item.productId },
+            data: {
+              quantity: { increment: item.quantity },
+            },
+          });
         }
       }
 
-      // Xử lý cập nhật PaymentStatus tương ứng
+      // 3. Xử lý PaymentStatus tương ứng
       let paymentStatus = order.paymentStatus;
       if (
         dto.status === OrderStatus.DELIVERED &&
@@ -378,6 +562,10 @@ export class OrdersService {
         data: {
           status: dto.status,
           paymentStatus,
+          ...(order.branchId === null &&
+            effectiveBranchId !== null && {
+              branchId: effectiveBranchId,
+            }),
         },
         include: {
           items: {

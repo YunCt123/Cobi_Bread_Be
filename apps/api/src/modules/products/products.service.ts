@@ -21,10 +21,17 @@ function slugify(text: string): string {
     .replace(/-+/g, '-');
 }
 
-function formatProduct(product: any, lang: string = 'vi') {
+function formatProduct(
+  product: any,
+  lang: string = 'vi',
+  includeQuantity: boolean = false,
+) {
   const isEn = lang === 'en';
+  const { quantity, ...rest } = product;
+
   return {
-    ...product,
+    ...rest,
+    ...(includeQuantity && { quantity }),
     displayName: isEn && product.nameEn ? product.nameEn : product.name,
     displayDescription:
       isEn && product.descriptionEn
@@ -50,7 +57,10 @@ function formatProduct(product: any, lang: string = 'vi') {
 export class ProductsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(query: QueryProductDto) {
+  async findAll(
+    query: QueryProductDto,
+    options?: { includeQuantity?: boolean; includeInactive?: boolean },
+  ) {
     const {
       categorySlug,
       storageType,
@@ -59,10 +69,15 @@ export class ProductsService {
       page = 1,
       limit = 20,
       lang = 'vi',
+      includeInactive,
     } = query;
 
+    const includeQuantity = options?.includeQuantity ?? false;
+    const allowInactive =
+      includeQuantity && (options?.includeInactive || includeInactive);
+
     const where: Prisma.ProductWhereInput = {
-      isActive: true,
+      ...(!allowInactive && { isActive: true }),
     };
 
     if (categorySlug) {
@@ -113,7 +128,7 @@ export class ProductsService {
     ]);
 
     return {
-      data: items.map((item) => formatProduct(item, lang)),
+      data: items.map((item) => formatProduct(item, lang, includeQuantity)),
       meta: {
         total,
         page,
@@ -123,7 +138,11 @@ export class ProductsService {
     };
   }
 
-  async findBySlug(slug: string, lang: string = 'vi') {
+  async findBySlug(
+    slug: string,
+    lang: string = 'vi',
+    includeQuantity: boolean = false,
+  ) {
     const product = await this.prisma.product.findUnique({
       where: { slug: slug.trim().toLowerCase() },
       include: {
@@ -143,7 +162,7 @@ export class ProductsService {
       throw new NotFoundException(`Không tìm thấy sản phẩm với slug: ${slug}`);
     }
 
-    return formatProduct(product, lang);
+    return formatProduct(product, lang, includeQuantity);
   }
 
   async create(dto: CreateProductDto) {
@@ -152,19 +171,24 @@ export class ProductsService {
       where: { id: dto.categoryId },
     });
     if (!category) {
-      throw new NotFoundException(`Không tìm thấy danh mục với ID: ${dto.categoryId}`);
+      throw new NotFoundException(
+        `Không tìm thấy danh mục với ID: ${dto.categoryId}`,
+      );
     }
 
     // 2. Kiểm tra SKU
+    const sku = dto.sku.trim();
     const existingSku = await this.prisma.product.findUnique({
-      where: { sku: dto.sku.trim() },
+      where: { sku },
     });
     if (existingSku) {
-      throw new ConflictException(`SKU '${dto.sku}' đã tồn tại trong hệ thống`);
+      throw new ConflictException(`SKU '${sku}' đã tồn tại trong hệ thống`);
     }
 
     // 3. Chuẩn hóa & kiểm tra Slug
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : slugify(dto.name);
+    const slug = dto.slug?.trim()
+      ? dto.slug.trim().toLowerCase()
+      : slugify(dto.name);
     const existingSlug = await this.prisma.product.findUnique({
       where: { slug },
     });
@@ -174,12 +198,13 @@ export class ProductsService {
 
     return this.prisma.product.create({
       data: {
-        sku: dto.sku.trim(),
+        sku,
         name: dto.name.trim(),
         nameEn: dto.nameEn?.trim() || null,
         slug,
         categoryId: dto.categoryId,
         price: dto.price,
+        quantity: dto.quantity ?? 0,
         netWeightG: dto.netWeightG,
         storageType: dto.storageType,
         shelfLifeFrozenDays: dto.shelfLifeFrozenDays ?? null,
@@ -189,7 +214,7 @@ export class ProductsService {
         ingredientsEn: dto.ingredientsEn?.trim() || null,
         nutritionJson: dto.nutritionJson ?? Prisma.JsonNull,
         images: dto.images ?? [],
-        description: dto.description?.trim() ?? null,
+        description: dto.description?.trim() || null,
         descriptionEn: dto.descriptionEn?.trim() || null,
         isActive: dto.isActive ?? true,
       },
@@ -212,7 +237,9 @@ export class ProductsService {
         where: { id: dto.categoryId },
       });
       if (!category) {
-        throw new NotFoundException(`Không tìm thấy danh mục với ID: ${dto.categoryId}`);
+        throw new NotFoundException(
+          `Không tìm thấy danh mục với ID: ${dto.categoryId}`,
+        );
       }
     }
 
@@ -221,17 +248,21 @@ export class ProductsService {
         where: { sku: dto.sku.trim() },
       });
       if (duplicateSku && duplicateSku.id !== id) {
-        throw new ConflictException(`SKU '${dto.sku}' đã tồn tại trong hệ thống`);
+        throw new ConflictException(
+          `SKU '${dto.sku}' đã tồn tại trong hệ thống`,
+        );
       }
     }
 
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : undefined;
+    const slug = dto.slug?.trim() ? dto.slug.trim().toLowerCase() : undefined;
     if (slug && slug !== existing.slug) {
       const duplicateSlug = await this.prisma.product.findUnique({
         where: { slug },
       });
       if (duplicateSlug && duplicateSlug.id !== id) {
-        throw new ConflictException(`Slug '${slug}' đã tồn tại trong hệ thống`);
+        throw new ConflictException(
+          `Slug '${slug}' đã tồn tại trong hệ thống`,
+        );
       }
     }
 
@@ -246,6 +277,7 @@ export class ProductsService {
         ...(slug && { slug }),
         ...(dto.categoryId && { categoryId: dto.categoryId }),
         ...(dto.price !== undefined && { price: dto.price }),
+        ...(dto.quantity !== undefined && { quantity: dto.quantity }),
         ...(dto.netWeightG !== undefined && { netWeightG: dto.netWeightG }),
         ...(dto.storageType && { storageType: dto.storageType }),
         ...(dto.shelfLifeFrozenDays !== undefined && {
@@ -264,7 +296,7 @@ export class ProductsService {
         }),
         ...(dto.images !== undefined && { images: dto.images }),
         ...(dto.description !== undefined && {
-          description: dto.description?.trim() ?? null,
+          description: dto.description?.trim() || null,
         }),
         ...(dto.descriptionEn !== undefined && {
           descriptionEn: dto.descriptionEn?.trim() || null,
@@ -280,9 +312,26 @@ export class ProductsService {
   async remove(id: string) {
     const existing = await this.prisma.product.findUnique({
       where: { id },
+      include: {
+        _count: {
+          select: {
+            inventoryBatches: true,
+            orderItems: true,
+          },
+        },
+      },
     });
     if (!existing) {
       throw new NotFoundException(`Không tìm thấy sản phẩm với ID: ${id}`);
+    }
+
+    if (
+      existing._count.inventoryBatches > 0 ||
+      existing._count.orderItems > 0
+    ) {
+      throw new ConflictException(
+        `Không thể xóa sản phẩm đang có dữ liệu liên kết (${existing._count.inventoryBatches} lô tồn kho, ${existing._count.orderItems} dòng đơn hàng). Hãy chuyển isActive = false.`,
+      );
     }
 
     return this.prisma.product.delete({

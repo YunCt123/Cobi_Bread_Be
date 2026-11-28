@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Param,
   Query,
   Body,
@@ -89,6 +90,24 @@ export class InventoryController {
     return this.inventoryService.updateBatch(
       id,
       dto,
+      user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Delete('batches/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary: 'Xóa lô hàng tồn kho (ADMIN / BRANCH_MANAGER theo chi nhánh)',
+  })
+  async removeBatch(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.inventoryService.removeBatch(
+      id,
       user.role as Role,
       user.branchId,
     );

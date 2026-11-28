@@ -19,9 +19,9 @@ import { OrdersService } from './orders.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
+import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../../common/guards/roles.guard.js';
-import { BranchScopeGuard } from '../../common/guards/branch-scope.guard.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator.js';
@@ -39,7 +39,7 @@ export class OrdersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Đặt hàng B2C (tự động trừ tồn kho theo FEFO, hỗ trợ cả Guest và Customer đã login)',
+      'Đặt hàng B2C (không bắt buộc branchId, không chặn kho tại Storefront; hỗ trợ Guest & Customer)',
   })
   async createOrder(@Body() dto: CreateOrderDto, @Req() req: Request) {
     let userId: string | null = null;
@@ -70,11 +70,12 @@ export class OrdersController {
   }
 
   @Get()
-  @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
   @ApiBearerAuth()
   @ApiOperation({
-    summary: 'Danh sách đơn hàng quản trị theo chi nhánh (ADMIN / BRANCH_MANAGER)',
+    summary:
+      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER xem đơn chi nhánh mình + đơn chưa gán chi nhánh)',
   })
   async findAll(
     @Query() query: QueryOrdersDto,
@@ -103,12 +104,33 @@ export class OrdersController {
     );
   }
 
+  @Patch(':id/assign-branch')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Gán chi nhánh xử lý cho đơn hàng mới (ADMIN gán bất kỳ chi nhánh; BRANCH_MANAGER nhận về chi nhánh mình)',
+  })
+  async assignBranch(
+    @Param('id') id: string,
+    @Body() dto: AssignOrderBranchDto,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.assignBranch(
+      id,
+      dto,
+      user.role as Role,
+      user.branchId,
+    );
+  }
+
   @Patch(':id/status')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Cập nhật trạng thái đơn hàng (tự động hoàn kho FEFO nếu chuyển sang CANCELLED)',
+      'Cập nhật trạng thái đơn hàng (kiểm tra/trừ tồn kho khi CONFIRMED, hoàn kho khi hủy đơn đã xác nhận)',
   })
   async updateStatus(
     @Param('id') id: string,

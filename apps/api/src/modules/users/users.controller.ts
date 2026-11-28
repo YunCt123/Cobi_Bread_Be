@@ -3,6 +3,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Param,
   Query,
   Body,
@@ -15,6 +16,7 @@ import { Role } from '@prisma/client';
 import { UsersService } from './users.service.js';
 import {
   CreateManagerDto,
+  CreateUserDto,
   QueryUsersDto,
   UpdateProfileDto,
   UpdateUserBranchDto,
@@ -33,14 +35,18 @@ export class UsersController {
 
   @Get('me/profile')
   @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Xem hồ sơ cá nhân & sổ địa chỉ của tài khoản hiện tại' })
+  @ApiOperation({
+    summary: 'Xem hồ sơ cá nhân & sổ địa chỉ của tài khoản hiện tại',
+  })
   async getMyProfile(@CurrentUser('userId') userId: string) {
     return this.usersService.getMyProfile(userId);
   }
 
   @Patch('me/profile')
   @UseGuards(JwtAuthGuard)
-  @ApiOperation({ summary: 'Cập nhật họ tên, số điện thoại, sổ địa chỉ cá nhân' })
+  @ApiOperation({
+    summary: 'Cập nhật họ tên, số điện thoại, sổ địa chỉ cá nhân',
+  })
   async updateMyProfile(
     @CurrentUser('userId') userId: string,
     @Body() dto: UpdateProfileDto,
@@ -52,18 +58,30 @@ export class UsersController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ApiOperation({
-    summary:
-      'Danh sách người dùng kèm tổng số đơn & tổng chi tiêu (ADMIN)',
+    summary: 'Danh sách người dùng kèm tổng số đơn & tổng chi tiêu (ADMIN)',
   })
   async findAll(@Query() query: QueryUsersDto) {
     return this.usersService.findAll(query);
+  }
+
+  @Post()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary: 'Tạo tài khoản nhân sự mới (ADMIN hoặc BRANCH_MANAGER) (ADMIN)',
+  })
+  async create(@Body() dto: CreateUserDto) {
+    return this.usersService.createUser(dto);
   }
 
   @Post('managers')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Tạo tài khoản Quản lý chi nhánh mới (ADMIN)' })
+  @ApiOperation({
+    summary: 'Tạo tài khoản Quản lý chi nhánh mới (Alias của POST /users) (ADMIN)',
+  })
   async createManager(@Body() dto: CreateManagerDto) {
     return this.usersService.createManager(dto);
   }
@@ -88,5 +106,16 @@ export class UsersController {
     @Body() dto: UpdateUserBranchDto,
   ) {
     return this.usersService.updateBranch(id, dto);
+  }
+
+  @Delete(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Xóa tài khoản người dùng (ADMIN)' })
+  async remove(
+    @Param('id') id: string,
+    @CurrentUser('userId') currentUserId: string,
+  ) {
+    return this.usersService.remove(id, currentUserId);
   }
 }
