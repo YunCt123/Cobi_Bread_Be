@@ -30,6 +30,7 @@ describe('ProductsService', () => {
     slug: 'banh-mi-kem-tuoi-pho-mai-75g',
     categoryId: 'cat-1',
     price: 29000,
+    quantity: 45,
     netWeightG: 75,
     storageType: StorageType.FRESH,
     shelfLifeFrozenDays: null,
@@ -66,7 +67,7 @@ describe('ProductsService', () => {
     service = new ProductsService(prismaMock as any);
   });
 
-  it('findAll should map bilingual display fields and search across VI/EN/SKU', async () => {
+  it('findAll (public storefront) should hide quantity completely and format bilingual fields', async () => {
     prismaMock.product.count.mockResolvedValue(1);
     prismaMock.product.findMany.mockResolvedValue([sampleProduct]);
 
@@ -79,7 +80,69 @@ describe('ProductsService', () => {
 
     expect(res.data[0].displayName).toBe('Fresh Cream Cheese Bread 75g');
     expect(res.data[0].category.displayName).toBe('Fresh Cream Bread');
+    expect(res.data[0]).not.toHaveProperty('quantity');
     expect(res.meta.total).toBe(1);
+  });
+
+  it('findAll (admin/manager) should include quantity and allow inactive products', async () => {
+    prismaMock.product.count.mockResolvedValue(1);
+    prismaMock.product.findMany.mockResolvedValue([
+      { ...sampleProduct, isActive: false },
+    ]);
+
+    const res = await service.findAll(
+      { lang: 'vi', page: 1, limit: 10 },
+      { includeQuantity: true, includeInactive: true },
+    );
+
+    expect(res.data[0].quantity).toBe(45);
+    expect(res.data[0].isActive).toBe(false);
+  });
+
+  it('findBySlug should hide quantity for public and show quantity for privileged callers', async () => {
+    prismaMock.product.findUnique.mockResolvedValue(sampleProduct);
+
+    const publicProd = await service.findBySlug(
+      'banh-mi-kem-tuoi-pho-mai-75g',
+      'vi',
+      false,
+    );
+    expect(publicProd).not.toHaveProperty('quantity');
+
+    const adminProd = await service.findBySlug(
+      'banh-mi-kem-tuoi-pho-mai-75g',
+      'vi',
+      true,
+    );
+    expect(adminProd.quantity).toBe(45);
+  });
+
+  it('create should persist quantity and default to 0 when omitted', async () => {
+    prismaMock.category.findUnique.mockResolvedValue({ id: 'cat-1' });
+    prismaMock.product.findUnique.mockResolvedValue(null);
+    prismaMock.product.create.mockResolvedValue({
+      ...sampleProduct,
+      quantity: 80,
+    });
+
+    const created = await service.create({
+      sku: 'CB-NEW-1',
+      name: 'Bánh Mới',
+      categoryId: 'cat-1',
+      price: 25000,
+      quantity: 80,
+      netWeightG: 75,
+      storageType: StorageType.FRESH,
+      shelfLifeChilledDays: 3,
+      ingredients: 'Bột mì',
+    });
+
+    expect(prismaMock.product.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ quantity: 80 }),
+      }),
+    );
+    expect(created.quantity).toBe(80);
   });
 
   it('create should throw NotFoundException if category does not exist', async () => {
@@ -117,15 +180,20 @@ describe('ProductsService', () => {
     ).rejects.toThrow(ConflictException);
   });
 
-  it('update should modify product successfully', async () => {
+  it('update should update product price and quantity', async () => {
     prismaMock.product.findUnique.mockResolvedValue(sampleProduct);
     prismaMock.product.update.mockResolvedValue({
       ...sampleProduct,
       price: 35000,
+      quantity: 120,
     });
 
-    const updated = await service.update('prod-1', { price: 35000 });
+    const updated = await service.update('prod-1', {
+      price: 35000,
+      quantity: 120,
+    });
     expect(updated.price).toBe(35000);
+    expect(updated.quantity).toBe(120);
   });
 
   it('remove should throw ConflictException when product is referenced by batches or orders', async () => {
@@ -149,12 +217,13 @@ describe('ProductsService', () => {
     expect(res.id).toBe('prod-1');
   });
 
-  it('CreateProductDto should preserve null shelfLifeFrozenDays instead of coercing to 0', async () => {
+  it('CreateProductDto should preserve null shelfLifeFrozenDays and validate integer quantity', async () => {
     const dto = plainToInstance(CreateProductDto, {
       sku: 'CB-TEST-1',
       name: 'Bánh Test',
       categoryId: 'cat-1',
       price: '30000',
+      quantity: '25',
       netWeightG: '90',
       storageType: StorageType.AMBIENT,
       shelfLifeFrozenDays: null,
@@ -166,5 +235,6 @@ describe('ProductsService', () => {
     expect(errors).toHaveLength(0);
     expect(dto.shelfLifeFrozenDays).toBeNull();
     expect(dto.price).toBe(30000);
+    expect(dto.quantity).toBe(25);
   });
 });

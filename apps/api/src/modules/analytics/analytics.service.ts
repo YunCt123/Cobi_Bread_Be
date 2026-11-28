@@ -199,6 +199,7 @@ export class AnalyticsService {
     }
 
     for (const order of ordersInRange) {
+      if (!order.branchId) continue;
       const stat = branchStatsMap.get(order.branchId);
       if (stat) {
         stat.orders += 1;

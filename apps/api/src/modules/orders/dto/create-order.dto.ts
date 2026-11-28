@@ -8,6 +8,7 @@ import {
   IsOptional,
   IsString,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -27,10 +28,18 @@ export class OrderItemInputDto {
 }
 
 export class CreateOrderDto {
-  @ApiProperty({ example: '7def3842-0cc6-4acf-8f23-dbafc5626786' })
+  @ApiPropertyOptional({
+    example: '7def3842-0cc6-4acf-8f23-dbafc5626786',
+    nullable: true,
+    description:
+      'ID chi nhánh (không bắt buộc — nếu bỏ trống, Admin/Manager sẽ điều phối sau)',
+  })
+  @ValidateIf(
+    (_, value) => value !== null && value !== undefined && value !== '',
+  )
   @IsString()
-  @IsNotEmpty({ message: 'branchId không được để trống' })
-  branchId!: string;
+  @IsOptional()
+  branchId?: string | null;
 
   @ApiProperty({ type: [OrderItemInputDto] })
   @IsArray()

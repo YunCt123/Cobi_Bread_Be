@@ -46,6 +46,13 @@ export class CreateProductDto {
   @Type(() => Number)
   price!: number;
 
+  @ApiPropertyOptional({ default: 0, minimum: 0, example: 100 })
+  @IsInt({ message: 'Số lượng (quantity) phải là số nguyên' })
+  @Min(0, { message: 'Số lượng (quantity) phải lớn hơn hoặc bằng 0' })
+  @IsOptional()
+  @Type(() => Number)
+  quantity?: number;
+
   @ApiProperty({ example: 75, minimum: 0 })
   @IsInt()
   @Min(0, { message: 'Trọng lượng (netWeightG) phải lớn hơn hoặc bằng 0' })

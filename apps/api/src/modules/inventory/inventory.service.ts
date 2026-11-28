@@ -62,6 +62,7 @@ export class InventoryService {
             sku: true,
             storageType: true,
             price: true,
+            quantity: true,
           },
         },
         branch: {
@@ -261,6 +262,7 @@ export class InventoryService {
       productId,
       productName: product.name,
       sku: product.sku,
+      productQuantity: product.quantity,
       totalAvailable,
       batchesCount: batches.length,
       earliestExpiry: batches[0]?.expiresAt ?? null,

@@ -46,6 +46,13 @@ export class UpdateProductDto {
   @Type(() => Number)
   price?: number;
 
+  @ApiPropertyOptional({ minimum: 0, example: 50 })
+  @IsInt({ message: 'Số lượng (quantity) phải là số nguyên' })
+  @Min(0, { message: 'Số lượng (quantity) phải lớn hơn hoặc bằng 0' })
+  @IsOptional()
+  @Type(() => Number)
+  quantity?: number;
+
   @ApiPropertyOptional({ minimum: 0 })
   @IsInt()
   @Min(0)

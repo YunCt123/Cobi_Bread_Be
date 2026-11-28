@@ -21,10 +21,17 @@ function slugify(text: string): string {
     .replace(/-+/g, '-');
 }
 
-function formatProduct(product: any, lang: string = 'vi') {
+function formatProduct(
+  product: any,
+  lang: string = 'vi',
+  includeQuantity: boolean = false,
+) {
   const isEn = lang === 'en';
+  const { quantity, ...rest } = product;
+
   return {
-    ...product,
+    ...rest,
+    ...(includeQuantity && { quantity }),
     displayName: isEn && product.nameEn ? product.nameEn : product.name,
     displayDescription:
       isEn && product.descriptionEn
@@ -50,7 +57,10 @@ function formatProduct(product: any, lang: string = 'vi') {
 export class ProductsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(query: QueryProductDto) {
+  async findAll(
+    query: QueryProductDto,
+    options?: { includeQuantity?: boolean; includeInactive?: boolean },
+  ) {
     const {
       categorySlug,
       storageType,
@@ -59,10 +69,15 @@ export class ProductsService {
       page = 1,
       limit = 20,
       lang = 'vi',
+      includeInactive,
     } = query;
 
+    const includeQuantity = options?.includeQuantity ?? false;
+    const allowInactive =
+      includeQuantity && (options?.includeInactive || includeInactive);
+
     const where: Prisma.ProductWhereInput = {
-      isActive: true,
+      ...(!allowInactive && { isActive: true }),
     };
 
     if (categorySlug) {
@@ -113,7 +128,7 @@ export class ProductsService {
     ]);
 
     return {
-      data: items.map((item) => formatProduct(item, lang)),
+      data: items.map((item) => formatProduct(item, lang, includeQuantity)),
       meta: {
         total,
         page,
@@ -123,7 +138,11 @@ export class ProductsService {
     };
   }
 
-  async findBySlug(slug: string, lang: string = 'vi') {
+  async findBySlug(
+    slug: string,
+    lang: string = 'vi',
+    includeQuantity: boolean = false,
+  ) {
     const product = await this.prisma.product.findUnique({
       where: { slug: slug.trim().toLowerCase() },
       include: {
@@ -143,7 +162,7 @@ export class ProductsService {
       throw new NotFoundException(`Không tìm thấy sản phẩm với slug: ${slug}`);
     }
 
-    return formatProduct(product, lang);
+    return formatProduct(product, lang, includeQuantity);
   }
 
   async create(dto: CreateProductDto) {
@@ -185,6 +204,7 @@ export class ProductsService {
         slug,
         categoryId: dto.categoryId,
         price: dto.price,
+        quantity: dto.quantity ?? 0,
         netWeightG: dto.netWeightG,
         storageType: dto.storageType,
         shelfLifeFrozenDays: dto.shelfLifeFrozenDays ?? null,
@@ -257,6 +277,7 @@ export class ProductsService {
         ...(slug && { slug }),
         ...(dto.categoryId && { categoryId: dto.categoryId }),
         ...(dto.price !== undefined && { price: dto.price }),
+        ...(dto.quantity !== undefined && { quantity: dto.quantity }),
         ...(dto.netWeightG !== undefined && { netWeightG: dto.netWeightG }),
         ...(dto.storageType && { storageType: dto.storageType }),
         ...(dto.shelfLifeFrozenDays !== undefined && {
