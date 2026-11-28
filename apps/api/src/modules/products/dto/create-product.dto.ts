@@ -1,91 +1,128 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsArray,
   IsBoolean,
   IsEnum,
   IsInt,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
   Min,
+  ValidateIf,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { StorageType } from '@prisma/client';
 
 export class CreateProductDto {
+  @ApiProperty({ example: 'CB-BMKT-PM-75' })
   @IsString()
   @IsNotEmpty({ message: 'SKU không được để trống' })
   sku!: string;
 
+  @ApiProperty({ example: 'Bánh Mì Kem Tươi Phô Mai 75g' })
   @IsString()
   @IsNotEmpty({ message: 'Tên sản phẩm không được để trống' })
   name!: string;
 
+  @ApiPropertyOptional({ example: 'Fresh Cream Cheese Bread 75g', nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  nameEn?: string;
+  nameEn?: string | null;
 
+  @ApiPropertyOptional({ example: 'banh-mi-kem-tuoi-pho-mai-75g' })
   @IsString()
   @IsOptional()
   slug?: string;
 
+  @ApiProperty({ example: 'uuid-category-id' })
   @IsString()
   @IsNotEmpty({ message: 'categoryId không được để trống' })
   categoryId!: string;
 
+  @ApiProperty({ example: 29000, minimum: 0 })
   @IsInt()
   @Min(0, { message: 'Giá sản phẩm phải lớn hơn hoặc bằng 0' })
   @Type(() => Number)
   price!: number;
 
+  @ApiProperty({ example: 75, minimum: 0 })
   @IsInt()
   @Min(0, { message: 'Trọng lượng (netWeightG) phải lớn hơn hoặc bằng 0' })
   @Type(() => Number)
   netWeightG!: number;
 
+  @ApiProperty({ enum: StorageType, example: StorageType.FRESH })
   @IsEnum(StorageType, {
     message: 'storageType phải là FRESH, FROZEN hoặc AMBIENT',
   })
   storageType!: StorageType;
 
-  @IsInt()
+  @ApiPropertyOptional({ nullable: true, example: 30 })
+  @Transform(({ value }) =>
+    value === '' || value === null || value === undefined
+      ? null
+      : Number(value),
+  )
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsInt({ message: 'shelfLifeFrozenDays phải là số nguyên' })
   @Min(0)
-  @IsOptional()
-  @Type(() => Number)
   shelfLifeFrozenDays?: number | null;
 
+  @ApiProperty({ example: 3, minimum: 0 })
   @IsInt()
   @Min(0, { message: 'Hạn dùng lạnh (shelfLifeChilledDays) phải lớn hơn hoặc bằng 0' })
   @Type(() => Number)
   shelfLifeChilledDays!: number;
 
+  @ApiPropertyOptional({ default: false })
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
   @IsBoolean()
   @IsOptional()
   isB2b?: boolean;
 
+  @ApiProperty({ example: 'Bột mì, sữa tươi, phô mai Mascarpone' })
   @IsString()
   @IsNotEmpty({ message: 'Thành phần (ingredients) không được để trống' })
   ingredients!: string;
 
+  @ApiPropertyOptional({ example: 'Wheat flour, fresh milk, Mascarpone cheese', nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  ingredientsEn?: string;
+  ingredientsEn?: string | null;
 
+  @ApiPropertyOptional({ nullable: true, example: { energyKcal: 285 } })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsObject({ message: 'nutritionJson phải là một object hợp lệ' })
   @IsOptional()
-  nutritionJson?: Record<string, any>;
+  nutritionJson?: Record<string, any> | null;
 
+  @ApiPropertyOptional({ type: [String] })
   @IsArray()
   @IsString({ each: true })
   @IsOptional()
   images?: string[];
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  description?: string;
+  description?: string | null;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  descriptionEn?: string;
+  descriptionEn?: string | null;
 
+  @ApiPropertyOptional({ default: true })
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
   @IsBoolean()
   @IsOptional()
   isActive?: boolean;

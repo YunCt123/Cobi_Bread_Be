@@ -2,6 +2,7 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
+  BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { CreateCategoryDto, UpdateCategoryDto } from './dto/category.dto.js';
@@ -81,7 +82,9 @@ export class CategoriesService {
   }
 
   async create(dto: CreateCategoryDto) {
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : slugify(dto.name);
+    const slug = dto.slug?.trim()
+      ? dto.slug.trim().toLowerCase()
+      : slugify(dto.name);
 
     const existing = await this.prisma.category.findUnique({
       where: { slug },
@@ -91,12 +94,24 @@ export class CategoriesService {
       throw new ConflictException(`Slug danh mục '${slug}' đã tồn tại`);
     }
 
+    const parentId = dto.parentId?.trim() || null;
+    if (parentId) {
+      const parent = await this.prisma.category.findUnique({
+        where: { id: parentId },
+      });
+      if (!parent) {
+        throw new NotFoundException(
+          `Không tìm thấy danh mục cha với ID: ${parentId}`,
+        );
+      }
+    }
+
     return this.prisma.category.create({
       data: {
         name: dto.name.trim(),
         nameEn: dto.nameEn?.trim() || null,
         slug,
-        parentId: dto.parentId ?? null,
+        parentId,
         displayOrder: dto.displayOrder ?? 0,
       },
     });
@@ -111,7 +126,7 @@ export class CategoriesService {
       throw new NotFoundException(`Không tìm thấy danh mục với ID: ${id}`);
     }
 
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : undefined;
+    const slug = dto.slug?.trim() ? dto.slug.trim().toLowerCase() : undefined;
 
     if (slug && slug !== existing.slug) {
       const duplicate = await this.prisma.category.findUnique({
@@ -122,14 +137,38 @@ export class CategoriesService {
       }
     }
 
+    let normalizedParentId: string | null | undefined;
+    if (dto.parentId !== undefined) {
+      normalizedParentId = dto.parentId?.trim() || null;
+      if (normalizedParentId === id) {
+        throw new BadRequestException(
+          'Danh mục không thể chọn chính nó làm danh mục cha',
+        );
+      }
+      if (normalizedParentId) {
+        const parent = await this.prisma.category.findUnique({
+          where: { id: normalizedParentId },
+        });
+        if (!parent) {
+          throw new NotFoundException(
+            `Không tìm thấy danh mục cha với ID: ${normalizedParentId}`,
+          );
+        }
+      }
+    }
+
     return this.prisma.category.update({
       where: { id },
       data: {
         ...(dto.name && { name: dto.name.trim() }),
         ...(dto.nameEn !== undefined && { nameEn: dto.nameEn?.trim() || null }),
         ...(slug && { slug }),
-        ...(dto.parentId !== undefined && { parentId: dto.parentId }),
-        ...(dto.displayOrder !== undefined && { displayOrder: dto.displayOrder }),
+        ...(normalizedParentId !== undefined && {
+          parentId: normalizedParentId,
+        }),
+        ...(dto.displayOrder !== undefined && {
+          displayOrder: dto.displayOrder,
+        }),
       },
     });
   }

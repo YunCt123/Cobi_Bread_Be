@@ -2,12 +2,14 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
+  BadRequestException,
 } from '@nestjs/common';
 import { OrderStatus, Prisma, Role } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import {
   CreateManagerDto,
+  CreateUserDto,
   QueryUsersDto,
   UpdateProfileDto,
   UpdateUserBranchDto,
@@ -100,22 +102,34 @@ export class UsersService {
     };
   }
 
-  async createManager(dto: CreateManagerDto) {
+  async createUser(dto: CreateUserDto) {
     const email = dto.email.toLowerCase().trim();
+    const targetRole = dto.role ?? Role.BRANCH_MANAGER;
+    const normalizedBranchId = dto.branchId?.trim() || null;
 
-    const [existingUser, branch] = await Promise.all([
-      this.prisma.user.findUnique({ where: { email } }),
-      this.prisma.branch.findUnique({ where: { id: dto.branchId } }),
-    ]);
+    if (targetRole === Role.BRANCH_MANAGER && !normalizedBranchId) {
+      throw new BadRequestException(
+        'Tài khoản BRANCH_MANAGER bắt buộc phải được gán branchId',
+      );
+    }
+
+    const existingUser = await this.prisma.user.findUnique({
+      where: { email },
+    });
 
     if (existingUser) {
       throw new ConflictException(`Email '${email}' đã tồn tại trong hệ thống`);
     }
 
-    if (!branch) {
-      throw new NotFoundException(
-        `Không tìm thấy chi nhánh với ID: ${dto.branchId}`,
-      );
+    if (normalizedBranchId) {
+      const branch = await this.prisma.branch.findUnique({
+        where: { id: normalizedBranchId },
+      });
+      if (!branch) {
+        throw new NotFoundException(
+          `Không tìm thấy chi nhánh với ID: ${normalizedBranchId}`,
+        );
+      }
     }
 
     const rawPassword = dto.password?.trim() || '123456';
@@ -128,9 +142,10 @@ export class UsersService {
         passwordHash,
         fullName: dto.fullName.trim(),
         phone: dto.phone?.trim() || null,
-        role: Role.BRANCH_MANAGER,
-        branchId: dto.branchId,
-        isActive: true,
+        role: targetRole,
+        branchId:
+          targetRole === Role.BRANCH_MANAGER ? normalizedBranchId : null,
+        isActive: dto.isActive ?? true,
       },
       select: {
         id: true,
@@ -151,6 +166,13 @@ export class UsersService {
         },
         createdAt: true,
       },
+    });
+  }
+
+  async createManager(dto: CreateManagerDto) {
+    return this.createUser({
+      ...dto,
+      role: Role.BRANCH_MANAGER,
     });
   }
 
@@ -189,9 +211,10 @@ export class UsersService {
   }
 
   async updateBranch(id: string, dto: UpdateUserBranchDto) {
+    const branchId = dto.branchId.trim();
     const [existing, branch] = await Promise.all([
       this.prisma.user.findUnique({ where: { id } }),
-      this.prisma.branch.findUnique({ where: { id: dto.branchId } }),
+      this.prisma.branch.findUnique({ where: { id: branchId } }),
     ]);
 
     if (!existing) {
@@ -200,14 +223,14 @@ export class UsersService {
 
     if (!branch) {
       throw new NotFoundException(
-        `Không tìm thấy chi nhánh với ID: ${dto.branchId}`,
+        `Không tìm thấy chi nhánh với ID: ${branchId}`,
       );
     }
 
     return this.prisma.user.update({
       where: { id },
       data: {
-        branchId: dto.branchId,
+        branchId,
         ...(existing.role === Role.CUSTOMER && {
           role: Role.BRANCH_MANAGER,
         }),
@@ -232,6 +255,31 @@ export class UsersService {
         createdAt: true,
       },
     });
+  }
+
+  async remove(id: string, currentUserId?: string) {
+    if (currentUserId && id === currentUserId) {
+      throw new BadRequestException(
+        'Không thể tự xóa tài khoản quản trị đang đăng nhập',
+      );
+    }
+
+    const existing = await this.prisma.user.findUnique({
+      where: { id },
+    });
+
+    if (!existing) {
+      throw new NotFoundException(`Không tìm thấy người dùng với ID: ${id}`);
+    }
+
+    await this.prisma.user.delete({
+      where: { id },
+    });
+
+    return {
+      deleted: true,
+      id,
+    };
   }
 
   async getMyProfile(userId: string) {

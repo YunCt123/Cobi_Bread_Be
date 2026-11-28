@@ -1,92 +1,129 @@
+import { ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsArray,
   IsBoolean,
   IsEnum,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   Min,
+  ValidateIf,
 } from 'class-validator';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import { StorageType } from '@prisma/client';
 
 export class UpdateProductDto {
+  @ApiPropertyOptional()
   @IsString()
   @IsOptional()
   sku?: string;
 
+  @ApiPropertyOptional()
   @IsString()
   @IsOptional()
   name?: string;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  nameEn?: string;
+  nameEn?: string | null;
 
+  @ApiPropertyOptional()
   @IsString()
   @IsOptional()
   slug?: string;
 
+  @ApiPropertyOptional()
   @IsString()
   @IsOptional()
   categoryId?: string;
 
+  @ApiPropertyOptional({ minimum: 0 })
   @IsInt()
   @Min(0)
   @IsOptional()
   @Type(() => Number)
   price?: number;
 
+  @ApiPropertyOptional({ minimum: 0 })
   @IsInt()
   @Min(0)
   @IsOptional()
   @Type(() => Number)
   netWeightG?: number;
 
+  @ApiPropertyOptional({ enum: StorageType })
   @IsEnum(StorageType)
   @IsOptional()
   storageType?: StorageType;
 
-  @IsInt()
+  @ApiPropertyOptional({ nullable: true })
+  @Transform(({ value }) =>
+    value === '' || value === null || value === undefined
+      ? null
+      : Number(value),
+  )
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsInt({ message: 'shelfLifeFrozenDays phải là số nguyên' })
   @Min(0)
-  @IsOptional()
-  @Type(() => Number)
   shelfLifeFrozenDays?: number | null;
 
+  @ApiPropertyOptional({ minimum: 0 })
   @IsInt()
   @Min(0)
   @IsOptional()
   @Type(() => Number)
   shelfLifeChilledDays?: number;
 
+  @ApiPropertyOptional()
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
   @IsBoolean()
   @IsOptional()
   isB2b?: boolean;
 
+  @ApiPropertyOptional()
   @IsString()
   @IsOptional()
   ingredients?: string;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  ingredientsEn?: string;
+  ingredientsEn?: string | null;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsObject({ message: 'nutritionJson phải là một object hợp lệ' })
   @IsOptional()
-  nutritionJson?: Record<string, any>;
+  nutritionJson?: Record<string, any> | null;
 
+  @ApiPropertyOptional({ type: [String] })
   @IsArray()
   @IsString({ each: true })
   @IsOptional()
   images?: string[];
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  description?: string;
+  description?: string | null;
 
+  @ApiPropertyOptional({ nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
-  @IsOptional()
-  descriptionEn?: string;
+  descriptionEn?: string | null;
 
+  @ApiPropertyOptional()
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return value;
+  })
   @IsBoolean()
   @IsOptional()
   isActive?: boolean;

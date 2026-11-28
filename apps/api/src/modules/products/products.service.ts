@@ -152,19 +152,24 @@ export class ProductsService {
       where: { id: dto.categoryId },
     });
     if (!category) {
-      throw new NotFoundException(`Không tìm thấy danh mục với ID: ${dto.categoryId}`);
+      throw new NotFoundException(
+        `Không tìm thấy danh mục với ID: ${dto.categoryId}`,
+      );
     }
 
     // 2. Kiểm tra SKU
+    const sku = dto.sku.trim();
     const existingSku = await this.prisma.product.findUnique({
-      where: { sku: dto.sku.trim() },
+      where: { sku },
     });
     if (existingSku) {
-      throw new ConflictException(`SKU '${dto.sku}' đã tồn tại trong hệ thống`);
+      throw new ConflictException(`SKU '${sku}' đã tồn tại trong hệ thống`);
     }
 
     // 3. Chuẩn hóa & kiểm tra Slug
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : slugify(dto.name);
+    const slug = dto.slug?.trim()
+      ? dto.slug.trim().toLowerCase()
+      : slugify(dto.name);
     const existingSlug = await this.prisma.product.findUnique({
       where: { slug },
     });
@@ -174,7 +179,7 @@ export class ProductsService {
 
     return this.prisma.product.create({
       data: {
-        sku: dto.sku.trim(),
+        sku,
         name: dto.name.trim(),
         nameEn: dto.nameEn?.trim() || null,
         slug,
@@ -189,7 +194,7 @@ export class ProductsService {
         ingredientsEn: dto.ingredientsEn?.trim() || null,
         nutritionJson: dto.nutritionJson ?? Prisma.JsonNull,
         images: dto.images ?? [],
-        description: dto.description?.trim() ?? null,
+        description: dto.description?.trim() || null,
         descriptionEn: dto.descriptionEn?.trim() || null,
         isActive: dto.isActive ?? true,
       },
@@ -212,7 +217,9 @@ export class ProductsService {
         where: { id: dto.categoryId },
       });
       if (!category) {
-        throw new NotFoundException(`Không tìm thấy danh mục với ID: ${dto.categoryId}`);
+        throw new NotFoundException(
+          `Không tìm thấy danh mục với ID: ${dto.categoryId}`,
+        );
       }
     }
 
@@ -221,17 +228,21 @@ export class ProductsService {
         where: { sku: dto.sku.trim() },
       });
       if (duplicateSku && duplicateSku.id !== id) {
-        throw new ConflictException(`SKU '${dto.sku}' đã tồn tại trong hệ thống`);
+        throw new ConflictException(
+          `SKU '${dto.sku}' đã tồn tại trong hệ thống`,
+        );
       }
     }
 
-    const slug = dto.slug ? dto.slug.trim().toLowerCase() : undefined;
+    const slug = dto.slug?.trim() ? dto.slug.trim().toLowerCase() : undefined;
     if (slug && slug !== existing.slug) {
       const duplicateSlug = await this.prisma.product.findUnique({
         where: { slug },
       });
       if (duplicateSlug && duplicateSlug.id !== id) {
-        throw new ConflictException(`Slug '${slug}' đã tồn tại trong hệ thống`);
+        throw new ConflictException(
+          `Slug '${slug}' đã tồn tại trong hệ thống`,
+        );
       }
     }
 
@@ -264,7 +275,7 @@ export class ProductsService {
         }),
         ...(dto.images !== undefined && { images: dto.images }),
         ...(dto.description !== undefined && {
-          description: dto.description?.trim() ?? null,
+          description: dto.description?.trim() || null,
         }),
         ...(dto.descriptionEn !== undefined && {
           descriptionEn: dto.descriptionEn?.trim() || null,
@@ -280,9 +291,26 @@ export class ProductsService {
   async remove(id: string) {
     const existing = await this.prisma.product.findUnique({
       where: { id },
+      include: {
+        _count: {
+          select: {
+            inventoryBatches: true,
+            orderItems: true,
+          },
+        },
+      },
     });
     if (!existing) {
       throw new NotFoundException(`Không tìm thấy sản phẩm với ID: ${id}`);
+    }
+
+    if (
+      existing._count.inventoryBatches > 0 ||
+      existing._count.orderItems > 0
+    ) {
+      throw new ConflictException(
+        `Không thể xóa sản phẩm đang có dữ liệu liên kết (${existing._count.inventoryBatches} lô tồn kho, ${existing._count.orderItems} dòng đơn hàng). Hãy chuyển isActive = false.`,
+      );
     }
 
     return this.prisma.product.delete({

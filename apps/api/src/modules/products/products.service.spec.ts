@@ -1,0 +1,170 @@
+import { ConflictException, NotFoundException } from '@nestjs/common';
+import { StorageType } from '@prisma/client';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CreateProductDto } from './dto/create-product.dto.js';
+import { ProductsService } from './products.service.js';
+
+describe('ProductsService', () => {
+  let service: ProductsService;
+  let prismaMock: {
+    product: {
+      count: ReturnType<typeof vi.fn>;
+      findMany: ReturnType<typeof vi.fn>;
+      findUnique: ReturnType<typeof vi.fn>;
+      create: ReturnType<typeof vi.fn>;
+      update: ReturnType<typeof vi.fn>;
+      delete: ReturnType<typeof vi.fn>;
+    };
+    category: {
+      findUnique: ReturnType<typeof vi.fn>;
+    };
+  };
+
+  const sampleProduct = {
+    id: 'prod-1',
+    sku: 'CB-BMKT-PM-75',
+    name: 'Bánh Mì Kem Tươi Phô Mai 75g',
+    nameEn: 'Fresh Cream Cheese Bread 75g',
+    slug: 'banh-mi-kem-tuoi-pho-mai-75g',
+    categoryId: 'cat-1',
+    price: 29000,
+    netWeightG: 75,
+    storageType: StorageType.FRESH,
+    shelfLifeFrozenDays: null,
+    shelfLifeChilledDays: 3,
+    isB2b: false,
+    ingredients: 'Bột mì, sữa tươi',
+    ingredientsEn: 'Wheat flour, fresh milk',
+    description: 'Mô tả VI',
+    descriptionEn: 'English desc',
+    images: [],
+    isActive: true,
+    category: {
+      id: 'cat-1',
+      name: 'Bánh Mì Kem Tươi',
+      nameEn: 'Fresh Cream Bread',
+      slug: 'banh-mi-kem-tuoi',
+    },
+  };
+
+  beforeEach(() => {
+    prismaMock = {
+      product: {
+        count: vi.fn(),
+        findMany: vi.fn(),
+        findUnique: vi.fn(),
+        create: vi.fn(),
+        update: vi.fn(),
+        delete: vi.fn(),
+      },
+      category: {
+        findUnique: vi.fn(),
+      },
+    };
+    service = new ProductsService(prismaMock as any);
+  });
+
+  it('findAll should map bilingual display fields and search across VI/EN/SKU', async () => {
+    prismaMock.product.count.mockResolvedValue(1);
+    prismaMock.product.findMany.mockResolvedValue([sampleProduct]);
+
+    const res = await service.findAll({
+      search: 'Cheese',
+      lang: 'en',
+      page: 1,
+      limit: 10,
+    });
+
+    expect(res.data[0].displayName).toBe('Fresh Cream Cheese Bread 75g');
+    expect(res.data[0].category.displayName).toBe('Fresh Cream Bread');
+    expect(res.meta.total).toBe(1);
+  });
+
+  it('create should throw NotFoundException if category does not exist', async () => {
+    prismaMock.category.findUnique.mockResolvedValue(null);
+
+    await expect(
+      service.create({
+        sku: 'SKU-1',
+        name: 'Test Bread',
+        categoryId: 'missing-cat',
+        price: 20000,
+        netWeightG: 80,
+        storageType: StorageType.FRESH,
+        shelfLifeChilledDays: 3,
+        ingredients: 'Flour',
+      }),
+    ).rejects.toThrow(NotFoundException);
+  });
+
+  it('create should throw ConflictException if SKU already exists', async () => {
+    prismaMock.category.findUnique.mockResolvedValue({ id: 'cat-1' });
+    prismaMock.product.findUnique.mockResolvedValueOnce(sampleProduct);
+
+    await expect(
+      service.create({
+        sku: 'CB-BMKT-PM-75',
+        name: 'Another Bread',
+        categoryId: 'cat-1',
+        price: 20000,
+        netWeightG: 80,
+        storageType: StorageType.FRESH,
+        shelfLifeChilledDays: 3,
+        ingredients: 'Flour',
+      }),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('update should modify product successfully', async () => {
+    prismaMock.product.findUnique.mockResolvedValue(sampleProduct);
+    prismaMock.product.update.mockResolvedValue({
+      ...sampleProduct,
+      price: 35000,
+    });
+
+    const updated = await service.update('prod-1', { price: 35000 });
+    expect(updated.price).toBe(35000);
+  });
+
+  it('remove should throw ConflictException when product is referenced by batches or orders', async () => {
+    prismaMock.product.findUnique.mockResolvedValue({
+      ...sampleProduct,
+      _count: { inventoryBatches: 1, orderItems: 0 },
+    });
+
+    await expect(service.remove('prod-1')).rejects.toThrow(ConflictException);
+    expect(prismaMock.product.delete).not.toHaveBeenCalled();
+  });
+
+  it('remove should delete unreferenced product', async () => {
+    prismaMock.product.findUnique.mockResolvedValue({
+      ...sampleProduct,
+      _count: { inventoryBatches: 0, orderItems: 0 },
+    });
+    prismaMock.product.delete.mockResolvedValue(sampleProduct);
+
+    const res = await service.remove('prod-1');
+    expect(res.id).toBe('prod-1');
+  });
+
+  it('CreateProductDto should preserve null shelfLifeFrozenDays instead of coercing to 0', async () => {
+    const dto = plainToInstance(CreateProductDto, {
+      sku: 'CB-TEST-1',
+      name: 'Bánh Test',
+      categoryId: 'cat-1',
+      price: '30000',
+      netWeightG: '90',
+      storageType: StorageType.AMBIENT,
+      shelfLifeFrozenDays: null,
+      shelfLifeChilledDays: '30',
+      ingredients: 'Bột mì',
+    });
+
+    const errors = await validate(dto);
+    expect(errors).toHaveLength(0);
+    expect(dto.shelfLifeFrozenDays).toBeNull();
+    expect(dto.price).toBe(30000);
+  });
+});
