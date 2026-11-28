@@ -2,7 +2,6 @@ import {
   Injectable,
   NotFoundException,
   ConflictException,
-  BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { CreateCategoryDto, UpdateCategoryDto } from './dto/category.dto.js';
@@ -24,18 +23,18 @@ function formatCategory(cat: any, lang: string = 'vi') {
   return {
     ...cat,
     displayName: isEn && cat.nameEn ? cat.nameEn : cat.name,
-    ...(cat.children && {
-      children: cat.children.map((child: any) => formatCategory(child, lang)),
-    }),
     ...(cat.products && {
-      products: cat.products.map((p: any) => ({
-        ...p,
-        displayName: isEn && p.nameEn ? p.nameEn : p.name,
-        displayDescription:
-          isEn && p.descriptionEn ? p.descriptionEn : (p.description ?? null),
-        displayIngredients:
-          isEn && p.ingredientsEn ? p.ingredientsEn : p.ingredients,
-      })),
+      products: cat.products.map((p: any) => {
+        const { quantity: _quantity, ...productRest } = p;
+        return {
+          ...productRest,
+          displayName: isEn && p.nameEn ? p.nameEn : p.name,
+          displayDescription:
+            isEn && p.descriptionEn ? p.descriptionEn : (p.description ?? null),
+          displayIngredients:
+            isEn && p.ingredientsEn ? p.ingredientsEn : p.ingredients,
+        };
+      }),
     }),
   };
 }
@@ -50,9 +49,6 @@ export class CategoriesService {
         displayOrder: 'asc',
       },
       include: {
-        children: {
-          orderBy: { displayOrder: 'asc' },
-        },
         _count: {
           select: { products: true },
         },
@@ -66,8 +62,6 @@ export class CategoriesService {
     const category = await this.prisma.category.findUnique({
       where: { id },
       include: {
-        children: true,
-        parent: true,
         products: {
           where: { isActive: true },
         },
@@ -94,24 +88,11 @@ export class CategoriesService {
       throw new ConflictException(`Slug danh mục '${slug}' đã tồn tại`);
     }
 
-    const parentId = dto.parentId?.trim() || null;
-    if (parentId) {
-      const parent = await this.prisma.category.findUnique({
-        where: { id: parentId },
-      });
-      if (!parent) {
-        throw new NotFoundException(
-          `Không tìm thấy danh mục cha với ID: ${parentId}`,
-        );
-      }
-    }
-
     return this.prisma.category.create({
       data: {
         name: dto.name.trim(),
         nameEn: dto.nameEn?.trim() || null,
         slug,
-        parentId,
         displayOrder: dto.displayOrder ?? 0,
       },
     });
@@ -137,35 +118,12 @@ export class CategoriesService {
       }
     }
 
-    let normalizedParentId: string | null | undefined;
-    if (dto.parentId !== undefined) {
-      normalizedParentId = dto.parentId?.trim() || null;
-      if (normalizedParentId === id) {
-        throw new BadRequestException(
-          'Danh mục không thể chọn chính nó làm danh mục cha',
-        );
-      }
-      if (normalizedParentId) {
-        const parent = await this.prisma.category.findUnique({
-          where: { id: normalizedParentId },
-        });
-        if (!parent) {
-          throw new NotFoundException(
-            `Không tìm thấy danh mục cha với ID: ${normalizedParentId}`,
-          );
-        }
-      }
-    }
-
     return this.prisma.category.update({
       where: { id },
       data: {
         ...(dto.name && { name: dto.name.trim() }),
         ...(dto.nameEn !== undefined && { nameEn: dto.nameEn?.trim() || null }),
         ...(slug && { slug }),
-        ...(normalizedParentId !== undefined && {
-          parentId: normalizedParentId,
-        }),
         ...(dto.displayOrder !== undefined && {
           displayOrder: dto.displayOrder,
         }),
@@ -178,7 +136,7 @@ export class CategoriesService {
       where: { id },
       include: {
         _count: {
-          select: { products: true, children: true },
+          select: { products: true },
         },
       },
     });
@@ -190,12 +148,6 @@ export class CategoriesService {
     if (existing._count.products > 0) {
       throw new ConflictException(
         `Không thể xóa danh mục đang chứa ${existing._count.products} sản phẩm`,
-      );
-    }
-
-    if (existing._count.children > 0) {
-      throw new ConflictException(
-        `Không thể xóa danh mục đang có ${existing._count.children} danh mục con`,
       );
     }
 

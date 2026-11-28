@@ -86,17 +86,14 @@ model User {
 }
 
 model Category {
-  id           String     @id @default(uuid())
+  id           String    @id @default(uuid())
   name         String
-  nameEn       String?    @map("name_en")
-  slug         String     @unique
-  parentId     String?    @map("parent_id")
-  parent       Category?  @relation("CategoryHierarchy", fields: [parentId], references: [id], onDelete: SetNull)
-  children     Category[] @relation("CategoryHierarchy")
-  displayOrder Int        @default(0) @map("display_order")
+  nameEn       String?   @map("name_en")
+  slug         String    @unique
+  displayOrder Int       @default(0) @map("display_order")
   products     Product[]
-  createdAt    DateTime   @default(now()) @map("created_at")
-  updatedAt    DateTime   @updatedAt @map("updated_at")
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
 
   @@map("categories")
 }

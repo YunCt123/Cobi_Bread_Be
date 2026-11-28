@@ -1,8 +1,4 @@
-import {
-  BadRequestException,
-  ConflictException,
-  NotFoundException,
-} from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CategoriesService } from './categories.service.js';
 
@@ -23,9 +19,7 @@ describe('CategoriesService', () => {
     name: 'Bánh Mì Kem Tươi',
     nameEn: 'Fresh Cream Bread',
     slug: 'banh-mi-kem-tuoi',
-    parentId: null,
     displayOrder: 1,
-    children: [],
   };
 
   beforeEach(() => {
@@ -41,7 +35,7 @@ describe('CategoriesService', () => {
     service = new CategoriesService(prismaMock as any);
   });
 
-  it('findAll should return localized displayName', async () => {
+  it('findAll should return flat categories with localized displayName', async () => {
     prismaMock.category.findMany.mockResolvedValue([sampleCategory]);
 
     const enCats = await service.findAll('en');
@@ -51,7 +45,15 @@ describe('CategoriesService', () => {
     expect(viCats[0].displayName).toBe('Bánh Mì Kem Tươi');
   });
 
-  it('create should auto-generate slug and create category', async () => {
+  it('findOne should throw NotFoundException when category does not exist', async () => {
+    prismaMock.category.findUnique.mockResolvedValue(null);
+
+    await expect(service.findOne('missing-id')).rejects.toThrow(
+      NotFoundException,
+    );
+  });
+
+  it('create should auto-generate slug and create flat category', async () => {
     prismaMock.category.findUnique.mockResolvedValue(null);
     prismaMock.category.create.mockResolvedValue(sampleCategory);
 
@@ -62,10 +64,12 @@ describe('CategoriesService', () => {
     });
 
     expect(prismaMock.category.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
+      data: {
+        name: 'Bánh Mì Kem Tươi',
+        nameEn: 'Fresh Cream Bread',
         slug: 'banh-mi-kem-tuoi',
-        parentId: null,
-      }),
+        displayOrder: 1,
+      },
     });
     expect(created.id).toBe('cat-1');
   });
@@ -78,28 +82,31 @@ describe('CategoriesService', () => {
     ).rejects.toThrow(ConflictException);
   });
 
-  it('update should throw BadRequestException if category sets itself as parent', async () => {
+  it('update should update category fields cleanly', async () => {
     prismaMock.category.findUnique.mockResolvedValue(sampleCategory);
+    prismaMock.category.update.mockResolvedValue({
+      ...sampleCategory,
+      displayOrder: 2,
+    });
 
-    await expect(
-      service.update('cat-1', { parentId: 'cat-1' }),
-    ).rejects.toThrow(BadRequestException);
+    const updated = await service.update('cat-1', { displayOrder: 2 });
+    expect(updated.displayOrder).toBe(2);
   });
 
-  it('update should throw NotFoundException if parentId does not exist', async () => {
+  it('update should throw ConflictException when updating to duplicate slug', async () => {
     prismaMock.category.findUnique
       .mockResolvedValueOnce(sampleCategory)
-      .mockResolvedValueOnce(null);
+      .mockResolvedValueOnce({ id: 'cat-2', slug: 'taken-slug' });
 
     await expect(
-      service.update('cat-1', { parentId: 'missing-parent' }),
-    ).rejects.toThrow(NotFoundException);
+      service.update('cat-1', { slug: 'taken-slug' }),
+    ).rejects.toThrow(ConflictException);
   });
 
   it('remove should throw ConflictException if category contains products', async () => {
     prismaMock.category.findUnique.mockResolvedValue({
       ...sampleCategory,
-      _count: { products: 3, children: 0 },
+      _count: { products: 3 },
     });
 
     await expect(service.remove('cat-1')).rejects.toThrow(ConflictException);
@@ -109,7 +116,7 @@ describe('CategoriesService', () => {
   it('remove should delete empty category', async () => {
     prismaMock.category.findUnique.mockResolvedValue({
       ...sampleCategory,
-      _count: { products: 0, children: 0 },
+      _count: { products: 0 },
     });
     prismaMock.category.delete.mockResolvedValue(sampleCategory);
 

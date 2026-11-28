@@ -25,13 +25,6 @@ export class CreateCategoryDto {
   @IsOptional()
   slug?: string;
 
-  @ApiPropertyOptional({ nullable: true })
-  @ValidateIf(
-    (_, value) => value !== null && value !== undefined && value !== '',
-  )
-  @IsString()
-  parentId?: string | null;
-
   @ApiPropertyOptional({ example: 1, minimum: 0 })
   @IsInt()
   @Min(0)
@@ -55,13 +48,6 @@ export class UpdateCategoryDto {
   @IsString()
   @IsOptional()
   slug?: string;
-
-  @ApiPropertyOptional({ nullable: true })
-  @ValidateIf(
-    (_, value) => value !== null && value !== undefined && value !== '',
-  )
-  @IsString()
-  parentId?: string | null;
 
   @ApiPropertyOptional({ minimum: 0 })
   @IsInt()
