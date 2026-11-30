@@ -274,4 +274,68 @@ export class InventoryService {
       })),
     };
   }
+
+  async getAlerts() {
+    const now = new Date();
+    const twoDaysLater = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+
+    const [expiringBatches, lowStockProducts] = await Promise.all([
+      this.prisma.inventoryBatch.findMany({
+        where: {
+          quantity: { gt: 0 },
+          expiresAt: {
+            gte: now,
+            lte: twoDaysLater,
+          },
+        },
+        include: {
+          product: {
+            select: {
+              id: true,
+              name: true,
+              nameEn: true,
+              sku: true,
+              storageType: true,
+            },
+          },
+          branch: {
+            select: {
+              id: true,
+              name: true,
+              nameEn: true,
+            },
+          },
+        },
+        orderBy: { expiresAt: 'asc' },
+      }),
+      this.prisma.product.findMany({
+        where: {
+          isActive: true,
+          quantity: { lte: 10 },
+        },
+        select: {
+          id: true,
+          name: true,
+          nameEn: true,
+          sku: true,
+          quantity: true,
+          storageType: true,
+          category: {
+            select: {
+              id: true,
+              name: true,
+              nameEn: true,
+            },
+          },
+        },
+        orderBy: { quantity: 'asc' },
+      }),
+    ]);
+
+    return {
+      generatedAt: now.toISOString(),
+      expiringBatches,
+      lowStockProducts,
+    };
+  }
 }

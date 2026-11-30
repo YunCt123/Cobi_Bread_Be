@@ -1,0 +1,120 @@
+{
+  "name": "Cobi Bread - 03 B2B RFQ Lead Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 03. B2B Wholesale RFQ Workflow\nNhận webhook POST `/webhook/b2b-rfq` khi khách doanh nghiệp gửi form báo giá sỉ (`POST /b2b-rfq`).\n\n1. Định dạng thông tin khách sỉ (`CAFE`, `HOTEL`, `RESTAURANT`, `DISTRIBUTOR`).\n2. Gửi thông báo tức thì cho Sales Team + gửi email xác nhận tự động tới khách hàng.",
+        "height": 200,
+        "width": 380
+      },
+      "id": "note-b2b-rfq",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 100]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "b2b-rfq",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-b2b-rfq",
+      "name": "Webhook B2B RFQ",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 380],
+      "webhookId": "cobi-bread-b2b-rfq"
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first().json.body ?? $input.first().json;\nconst interests = Array.isArray(payload.productInterests)\n  ? payload.productInterests.join(', ')\n  : (payload.productInterests ?? 'Chưa chỉ định');\n\nreturn [{\n  json: {\n    ...payload,\n    salesSummary: [\n      `🏢 YÊU CẦU BÁO GIÁ SỈ MỚI (${payload.rfqCode ?? payload.rfqId})`,\n      `Công ty: ${payload.companyName} (${payload.businessType})`,\n      `Liên hệ: ${payload.contactName} | SĐT: ${payload.phone} | Email: ${payload.email}`,\n      `Sản lượng dự kiến: ${payload.expectedVolume}`,\n      `Sản phẩm quan tâm: ${interests}`,\n      `Ghi chú: ${payload.notes ?? 'Không có'}`\n    ].join('\\n'),\n    autoReplySubject: `[Cobi Bread B2B] Đã tiếp nhận yêu cầu ${payload.rfqCode ?? ''} của ${payload.companyName}`,\n    autoReplyBody: `Xin chào ${payload.contactName},\\n\\nCobi Bread đã nhận được yêu cầu báo giá sỉ ${payload.rfqCode ? '(' + payload.rfqCode + ') ' : ''}từ ${payload.companyName} (Sản lượng dự kiến: ${payload.expectedVolume}). Bộ phận B2B của chúng tôi sẽ liên hệ lại qua SĐT ${payload.phone} trong vòng 4 giờ làm việc.\\n\\nTrân trọng,\\nCobi Bread Wholesale Team`\n  }\n}];"
+      },
+      "id": "code-format-rfq",
+      "name": "Format B2B Lead Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.B2B_SALES_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { rfqId: $json.rfqId, companyName: $json.companyName, businessType: $json.businessType, message: $json.salesSummary } }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "http-notify-sales",
+      "name": "Notify B2B Sales Team",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.B2B_AUTOREPLY_EMAIL_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { to: $json.email, subject: $json.autoReplySubject, body: $json.autoReplyBody } }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "http-send-autoreply",
+      "name": "Send Auto-Reply to Lead",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [720, 480],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Webhook B2B RFQ": {
+      "main": [
+        [
+          {
+            "node": "Format B2B Lead Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format B2B Lead Summary": {
+      "main": [
+        [
+          {
+            "node": "Notify B2B Sales Team",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send Auto-Reply to Lead",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    }
+  ]
+}

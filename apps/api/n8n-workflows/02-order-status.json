@@ -1,0 +1,137 @@
+{
+  "name": "Cobi Bread - 02 Order Status Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 02. Order Status Updated Workflow\nNhận webhook POST `/webhook/order-status` từ NestJS API (`OrdersService.updateStatus`).\n\nTự động định tuyến thông báo cho khách hàng theo trạng thái (`CONFIRMED`, `SHIPPING`, `DELIVERED`, `CANCELLED`).",
+        "height": 180,
+        "width": 360
+      },
+      "id": "note-order-status",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 100]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "order-status",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-order-status",
+      "name": "Webhook Order Status",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 360],
+      "webhookId": "cobi-bread-order-status"
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first().json.body ?? $input.first().json;\nconst statusMessages = {\n  CONFIRMED: `Đơn hàng ${payload.orderCode} đã được xác nhận và đang chuẩn bị bánh.`,\n  PREPARING: `Đơn hàng ${payload.orderCode} đang được đóng gói tại chi nhánh.`,\n  SHIPPING: `Đơn hàng ${payload.orderCode} đang trên đường giao đến bạn!`,\n  DELIVERED: `Đơn hàng ${payload.orderCode} đã giao thành công. Cảm ơn bạn đã chọn Cobi Bread!`,\n  CANCELLED: `Đơn hàng ${payload.orderCode} đã bị hủy. Vui lòng liên hệ CSKH nếu cần hỗ trợ.`\n};\n\nconst customerEmail = payload.customer?.email ?? payload.shippingAddress?.email ?? null;\nconst customerName = payload.customer?.fullName ?? payload.shippingAddress?.fullName ?? 'Quý khách';\n\nreturn [{\n  json: {\n    ...payload,\n    customerEmail,\n    customerName,\n    subject: `[Cobi Bread] Cập nhật đơn hàng ${payload.orderCode} - ${payload.status}`,\n    message: statusMessages[payload.status] ?? `Đơn hàng ${payload.orderCode} đã chuyển sang trạng thái ${payload.status}.`\n  }\n}];"
+      },
+      "id": "code-prepare-customer-msg",
+      "name": "Prepare Customer Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 360]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-email",
+              "leftValue": "={{ $json.customerEmail }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-has-customer-email",
+      "name": "Has Customer Email?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 360]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CUSTOMER_NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { to: $json.customerEmail, customerName: $json.customerName, orderCode: $json.orderCode, previousStatus: $json.previousStatus, status: $json.status, subject: $json.subject, message: $json.message } }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "http-send-status-notification",
+      "name": "Send Customer Status Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Webhook Order Status": {
+      "main": [
+        [
+          {
+            "node": "Prepare Customer Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Customer Notification": {
+      "main": [
+        [
+          {
+            "node": "Has Customer Email?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Customer Email?": {
+      "main": [
+        [
+          {
+            "node": "Send Customer Status Notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    }
+  ]
+}

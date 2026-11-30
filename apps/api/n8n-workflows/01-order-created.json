@@ -1,0 +1,163 @@
+{
+  "name": "Cobi Bread - 01 Order Created Notification",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 01. Order Created Workflow\nNhận webhook POST `/webhook/order-created` từ NestJS API (`OrdersService.createOrder`).\n\n### Setup nhanh:\n1. Thiết lập Header Auth hoặc kiểm tra `x-n8n-api-key` khớp `N8N_API_KEY` trong `.env`.\n2. Cập nhật `TELEGRAM_OPS_CHAT_ID` / Bot credential hoặc đổi node thông báo sang Zalo OA / Email.\n3. Kích hoạt **Active**.",
+        "height": 220,
+        "width": 360
+      },
+      "id": "note-overview",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 100]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "order-created",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-order-created",
+      "name": "Webhook Order Created",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 380],
+      "webhookId": "cobi-bread-order-created"
+    },
+    {
+      "parameters": {
+        "jsCode": "const payload = $input.first().json.body ?? $input.first().json;\nconst items = Array.isArray(payload.items) ? payload.items : [];\nconst itemLines = items.map((it) => {\n  const name = it.product?.name ?? it.productId;\n  const storage = it.product?.storageType === 'FRESH' ? 'FRESH' : 'FROZEN';\n  return `- ${name} [${storage}] x${it.quantity} (${Number(it.unitPrice || 0).toLocaleString('vi-VN')}đ)`;\n});\n\nconst tags = [];\nif (payload.hasFreshItems) tags.push('🔥 BÁNH TƯƠI (Cần xử lý ngay)');\nif (payload.hasFrozenItems) tags.push('❄️ ĐÔNG LẠNH (Đóng thùng giữ nhiệt)');\n\nreturn [{\n  json: {\n    ...payload,\n    routingTags: tags.join(' | '),\n    formattedMessage: [\n      `🥐 ĐƠN HÀNG MỚI: ${payload.orderCode}`,\n      `Trạng thái: ${payload.status} | Thanh toán: ${payload.paymentMethod}`,\n      `Giao hàng: ${payload.deliveryType}`,\n      `Chi nhánh: ${payload.branch?.name ?? 'Chưa điều phối'}`,\n      `Tổng tiền: ${Number(payload.totalAmount || 0).toLocaleString('vi-VN')}đ`,\n      tags.length ? `Phân loại: ${tags.join(' | ')}` : '',\n      `Chi tiết:\\n${itemLines.join('\\n')}`\n    ].filter(Boolean).join('\\n')\n  }\n}];"
+      },
+      "id": "code-format-order",
+      "name": "Format Order Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 380]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-fresh",
+              "leftValue": "={{ $json.hasFreshItems }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-fresh-items",
+      "name": "Has Fresh Bakery Items?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [700, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OPS_ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { channel: 'kitchen-urgent', orderCode: $json.orderCode, hasFreshItems: true, hasFrozenItems: $json.hasFrozenItems, message: $json.formattedMessage } }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "http-notify-kitchen-urgent",
+      "name": "Notify Kitchen Urgent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OPS_ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { channel: 'cold-chain-warehouse', orderCode: $json.orderCode, hasFreshItems: false, hasFrozenItems: $json.hasFrozenItems, message: $json.formattedMessage } }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "http-notify-cold-warehouse",
+      "name": "Notify Cold Chain Warehouse",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [960, 480],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Webhook Order Created": {
+      "main": [
+        [
+          {
+            "node": "Format Order Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Order Alert": {
+      "main": [
+        [
+          {
+            "node": "Has Fresh Bakery Items?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Fresh Bakery Items?": {
+      "main": [
+        [
+          {
+            "node": "Notify Kitchen Urgent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Notify Cold Chain Warehouse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    }
+  ]
+}

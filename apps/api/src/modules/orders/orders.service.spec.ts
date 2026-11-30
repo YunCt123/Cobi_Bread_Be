@@ -9,12 +9,14 @@ import {
   PaymentMethod,
   PaymentStatus,
   Role,
+  StorageType,
 } from '@prisma/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { OrdersService } from './orders.service.js';
 
 describe('OrdersService', () => {
   let service: OrdersService;
+  let n8nMock: { emit: ReturnType<typeof vi.fn> };
   let txMock: {
     branch: { findUnique: ReturnType<typeof vi.fn> };
     product: {
@@ -75,7 +77,10 @@ describe('OrdersService', () => {
         update: vi.fn(),
       },
     };
-    service = new OrdersService(prismaMock as any);
+    n8nMock = {
+      emit: vi.fn().mockResolvedValue(undefined),
+    };
+    service = new OrdersService(prismaMock as any, n8nMock as any);
   });
 
   it('createOrder should allow placing order WITHOUT branchId and without blocking on stock', async () => {
@@ -85,10 +90,24 @@ describe('OrdersService', () => {
       price: 30000,
       quantity: 0,
       isActive: true,
+      storageType: StorageType.FRESH,
     });
     txMock.order.create.mockImplementation(async ({ data }) => ({
       id: 'order-1',
       ...data,
+      items: [
+        {
+          productId: 'prod-1',
+          quantity: 5,
+          unitPrice: 30000,
+          product: {
+            id: 'prod-1',
+            name: 'Bánh Mì Kem Tươi',
+            storageType: StorageType.FRESH,
+          },
+        },
+      ],
+      branch: null,
     }));
 
     const order = await service.createOrder(
@@ -106,6 +125,15 @@ describe('OrdersService', () => {
     expect(order.totalAmount).toBe(150000);
     expect(txMock.inventoryBatch.update).not.toHaveBeenCalled();
     expect(txMock.product.update).not.toHaveBeenCalled();
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'order-created',
+      expect.objectContaining({
+        event: 'order-created',
+        orderId: 'order-1',
+        hasFreshItems: true,
+        hasFrozenItems: false,
+      }),
+    );
   });
 
   it('findAll for BRANCH_MANAGER should include own branch orders AND unassigned orders (branchId: null)', async () => {
@@ -193,6 +221,15 @@ describe('OrdersService', () => {
       data: { quantity: { decrement: 3 } },
     });
     expect(confirmed.status).toBe(OrderStatus.CONFIRMED);
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'order-status',
+      expect.objectContaining({
+        event: 'order-status',
+        orderId: 'order-1',
+        previousStatus: OrderStatus.PENDING,
+        status: OrderStatus.CONFIRMED,
+      }),
+    );
   });
 
   it('updateStatus -> CONFIRMED should deduct FEFO InventoryBatch when batches exist', async () => {
