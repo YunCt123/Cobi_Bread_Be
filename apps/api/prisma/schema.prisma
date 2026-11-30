@@ -48,6 +48,22 @@ enum DeliveryType {
   PICKUP
 }
 
+enum BusinessType {
+  CAFE
+  HOTEL
+  RESTAURANT
+  DISTRIBUTOR
+  OTHER
+}
+
+enum RfqStatus {
+  NEW
+  CONTACTED
+  QUOTED
+  WON
+  LOST
+}
+
 model Branch {
   id               String           @id @default(uuid())
   name             String
@@ -199,4 +215,22 @@ model TrafficLog {
 
   @@index([createdAt])
   @@map("traffic_logs")
+}
+
+model B2bRfq {
+  id               String       @id @default(uuid())
+  companyName      String       @map("company_name")
+  contactName      String       @map("contact_name")
+  email            String
+  phone            String
+  businessType     BusinessType @map("business_type")
+  expectedVolume   String       @map("expected_volume")
+  productInterests Json?        @map("product_interests")
+  notes            String?
+  status           RfqStatus    @default(NEW)
+  createdAt        DateTime     @default(now()) @map("created_at")
+  updatedAt        DateTime     @updatedAt @map("updated_at")
+
+  @@index([status, createdAt])
+  @@map("b2b_rfqs")
 }

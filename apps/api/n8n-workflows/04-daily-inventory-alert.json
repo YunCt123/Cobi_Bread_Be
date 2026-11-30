@@ -1,0 +1,176 @@
+{
+  "name": "Cobi Bread - 04 Daily FEFO & Low-Stock Inventory Alert",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 04. Daily Inventory Alert Workflow\nChạy định kỳ lúc **07:00 sáng mỗi ngày**.\n\n1. Gọi `GET {{ $env.COBI_API_BASE_URL }}/inventory/alerts` với header `x-n8n-api-key: {{ $env.N8N_API_KEY }}`.\n2. Nếu có lô hàng sắp hết hạn (<= 2 ngày) hoặc sản phẩm tồn kho <= 10, tổng hợp báo cáo gửi quản lý vận hành.",
+        "height": 200,
+        "width": 400
+      },
+      "id": "note-daily-alerts",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [140, 100]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "schedule-daily-7am",
+      "name": "Daily 07:00 Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [200, 380]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.COBI_API_BASE_URL || 'http://localhost:3001') + '/inventory/alerts' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-n8n-api-key",
+              "value": "={{ $env.N8N_API_KEY }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "http-fetch-inventory-alerts",
+      "name": "Fetch Inventory Alerts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 380],
+      "retryOnFail": true,
+      "maxTries": 3
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\nconst expiringBatches = Array.isArray(data.expiringBatches) ? data.expiringBatches : [];\nconst lowStockProducts = Array.isArray(data.lowStockProducts) ? data.lowStockProducts : [];\nconst hasAlerts = expiringBatches.length > 0 || lowStockProducts.length > 0;\n\nconst expiringLines = expiringBatches.map((b) => {\n  const prodName = b.product?.name ?? b.productId;\n  const branchName = b.branch?.name ?? b.branchId;\n  const exp = new Date(b.expiresAt).toLocaleDateString('vi-VN');\n  return `- [${branchName}] ${prodName} (Lô ${b.batchCode}): còn ${b.quantity}, HSD ${exp}`;\n});\n\nconst lowStockLines = lowStockProducts.map((p) => `- ${p.name} (${p.sku}): tồn ${p.quantity}`);\n\nreturn [{\n  json: {\n    hasAlerts,\n    expiringCount: expiringBatches.length,\n    lowStockCount: lowStockProducts.length,\n    digestMessage: [\n      `⚠️ BÁO CÁO TỒN KHO HÀNG NGÀY (${data.generatedAt ?? new Date().toISOString()})`,\n      `1. Lô hàng sắp hết hạn <= 2 ngày (${expiringBatches.length}):`,\n      ...(expiringLines.length ? expiringLines : ['- Không có']),\n      `2. Sản phẩm tồn kho thấp <= 10 (${lowStockProducts.length}):`,\n      ...(lowStockLines.length ? lowStockLines : ['- Không có'])\n    ].join('\\n')\n  }\n}];"
+      },
+      "id": "code-format-inventory-digest",
+      "name": "Format Daily Inventory Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 380]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-alerts",
+              "leftValue": "={{ $json.hasAlerts }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-any-inventory-alerts",
+      "name": "Any Inventory Alerts?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [920, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.OPS_ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ { channel: 'inventory-daily-digest', expiringCount: $json.expiringCount, lowStockCount: $json.lowStockCount, message: $json.digestMessage } }}",
+        "options": {
+          "timeout": 5000
+        }
+      },
+      "id": "http-send-inventory-digest",
+      "name": "Send Daily Inventory Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1160, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Daily 07:00 Trigger": {
+      "main": [
+        [
+          {
+            "node": "Fetch Inventory Alerts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Inventory Alerts": {
+      "main": [
+        [
+          {
+            "node": "Format Daily Inventory Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Daily Inventory Digest": {
+      "main": [
+        [
+          {
+            "node": "Any Inventory Alerts?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any Inventory Alerts?": {
+      "main": [
+        [
+          {
+            "node": "Send Daily Inventory Digest",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    }
+  ]
+}

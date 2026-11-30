@@ -11,7 +11,7 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
 import { InventoryService } from './inventory.service.js';
 import { QueryBatchesDto } from './dto/query-batches.dto.js';
@@ -24,11 +24,28 @@ import { BranchScopeGuard } from '../../common/guards/branch-scope.guard.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator.js';
+import { N8nOrAdminGuard } from '../n8n/n8n-or-admin.guard.js';
 
 @ApiTags('Inventory')
 @Controller('inventory')
 export class InventoryController {
   constructor(private readonly inventoryService: InventoryService) {}
+
+  @Get('alerts')
+  @UseGuards(N8nOrAdminGuard)
+  @ApiBearerAuth()
+  @ApiHeader({
+    name: 'x-n8n-api-key',
+    required: false,
+    description: 'API key dành cho n8n Cron Workflow (hoặc dùng JWT ADMIN)',
+  })
+  @ApiOperation({
+    summary:
+      'Lấy cảnh báo lô hàng sắp hết hạn (<= 2 ngày) & sản phẩm sắp hết hàng (<= 10) (n8n API Key hoặc Admin)',
+  })
+  async getAlerts() {
+    return this.inventoryService.getAlerts();
+  }
 
   @Get('availability')
   @ApiOperation({

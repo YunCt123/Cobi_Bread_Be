@@ -18,7 +18,10 @@ describe('InventoryService', () => {
       delete: ReturnType<typeof vi.fn>;
     };
     branch: { findUnique: ReturnType<typeof vi.fn> };
-    product: { findUnique: ReturnType<typeof vi.fn> };
+    product: {
+      findUnique: ReturnType<typeof vi.fn>;
+      findMany: ReturnType<typeof vi.fn>;
+    };
   };
 
   const sampleBatch = {
@@ -41,7 +44,10 @@ describe('InventoryService', () => {
         delete: vi.fn(),
       },
       branch: { findUnique: vi.fn() },
-      product: { findUnique: vi.fn() },
+      product: {
+        findUnique: vi.fn(),
+        findMany: vi.fn(),
+      },
     };
     service = new InventoryService(prismaMock as any);
   });
@@ -133,5 +139,36 @@ describe('InventoryService', () => {
 
     const res = await service.removeBatch('batch-1', Role.ADMIN);
     expect(res).toEqual({ deleted: true, id: 'batch-1' });
+  });
+
+  it('getAlerts should return expiring batches (<= 2 days) and active low-stock products (<= 10)', async () => {
+    const expiring = [sampleBatch];
+    const lowStock = [
+      { id: 'prod-low', name: 'Bánh Croissant', sku: 'CR-01', quantity: 5 },
+    ];
+    prismaMock.inventoryBatch.findMany.mockResolvedValue(expiring);
+    prismaMock.product.findMany.mockResolvedValue(lowStock);
+
+    const result = await service.getAlerts();
+
+    expect(prismaMock.inventoryBatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          quantity: { gt: 0 },
+          expiresAt: expect.objectContaining({
+            gte: expect.any(Date),
+            lte: expect.any(Date),
+          }),
+        }),
+      }),
+    );
+    expect(prismaMock.product.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { isActive: true, quantity: { lte: 10 } },
+      }),
+    );
+    expect(result.expiringBatches).toEqual(expiring);
+    expect(result.lowStockProducts).toEqual(lowStock);
+    expect(result.generatedAt).toEqual(expect.any(String));
   });
 });

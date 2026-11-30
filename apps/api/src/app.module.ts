@@ -11,10 +11,13 @@ import { OrdersModule } from './modules/orders/orders.module.js';
 import { UsersModule } from './modules/users/users.module.js';
 import { AnalyticsModule } from './modules/analytics/analytics.module.js';
 import { UploadsModule } from './modules/uploads/uploads.module.js';
+import { N8nModule } from './modules/n8n/n8n.module.js';
+import { B2bRfqModule } from './modules/b2b-rfq/b2b-rfq.module.js';
 
 @Module({
   imports: [
     PrismaModule,
+    N8nModule,
     AuthModule,
     BranchesModule,
     CategoriesModule,
@@ -24,6 +27,7 @@ import { UploadsModule } from './modules/uploads/uploads.module.js';
     UsersModule,
     AnalyticsModule,
     UploadsModule,
+    B2bRfqModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -10,8 +10,10 @@ import {
   PaymentStatus,
   Prisma,
   Role,
+  StorageType,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { N8nService } from '../n8n/n8n.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
@@ -19,10 +21,13 @@ import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
 
 @Injectable()
 export class OrdersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly n8nService: N8nService,
+  ) {}
 
   async createOrder(dto: CreateOrderDto, userId?: string | null) {
-    return this.prisma.$transaction(async (tx) => {
+    const createdOrder = await this.prisma.$transaction(async (tx) => {
       const normalizedBranchId = dto.branchId?.trim() || null;
 
       // 1. Nếu client có chọn chi nhánh trước thì kiểm tra chi nhánh tồn tại
@@ -110,6 +115,7 @@ export class OrdersService {
                   nameEn: true,
                   sku: true,
                   price: true,
+                  storageType: true,
                 },
               },
               batch: {
@@ -133,6 +139,40 @@ export class OrdersService {
         },
       });
     });
+
+    const items = createdOrder.items ?? [];
+    const hasFreshItems = items.some(
+      (item) => item.product?.storageType === StorageType.FRESH,
+    );
+    const hasFrozenItems = items.some(
+      (item) => item.product?.storageType === StorageType.FROZEN,
+    );
+
+    await this.n8nService.emit('order-created', {
+      event: 'order-created',
+      orderId: createdOrder.id,
+      orderCode: createdOrder.orderCode,
+      status: createdOrder.status,
+      paymentMethod: createdOrder.paymentMethod,
+      paymentStatus: createdOrder.paymentStatus,
+      deliveryType: createdOrder.deliveryType,
+      totalAmount: createdOrder.totalAmount,
+      shippingAddress: createdOrder.shippingAddress,
+      branchId: createdOrder.branchId,
+      branch: createdOrder.branch ?? null,
+      note: createdOrder.note ?? null,
+      hasFreshItems,
+      hasFrozenItems,
+      items: items.map((item) => ({
+        productId: item.productId,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        product: item.product ?? null,
+      })),
+      createdAt: createdOrder.createdAt,
+    });
+
+    return createdOrder;
   }
 
   async getMyOrders(userId: string) {
@@ -424,7 +464,7 @@ export class OrdersService {
       !isPendingBefore &&
       order.status !== OrderStatus.CANCELLED;
 
-    return this.prisma.$transaction(async (tx) => {
+    const updatedOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
 
       // 1. Khi Admin/Manager xác nhận đơn từ PENDING -> kiểm tra & trừ tồn kho (InventoryBatch FEFO hoặc Product.quantity)
@@ -575,8 +615,37 @@ export class OrdersService {
             },
           },
           branch: true,
+          user: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+              phone: true,
+            },
+          },
         },
       });
     });
+
+    const updatedRecord = updatedOrder as typeof updatedOrder & {
+      branch?: unknown;
+      user?: unknown;
+    };
+
+    await this.n8nService.emit('order-status', {
+      event: 'order-status',
+      orderId: updatedOrder.id,
+      orderCode: updatedOrder.orderCode,
+      previousStatus: order.status,
+      status: updatedOrder.status,
+      paymentStatus: updatedOrder.paymentStatus,
+      totalAmount: updatedOrder.totalAmount,
+      shippingAddress: updatedOrder.shippingAddress,
+      customer: updatedRecord.user ?? null,
+      branch: updatedRecord.branch ?? null,
+      updatedAt: updatedOrder.updatedAt,
+    });
+
+    return updatedOrder;
   }
 }
