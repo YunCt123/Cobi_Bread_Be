@@ -56,12 +56,13 @@ enum BusinessType {
   OTHER
 }
 
-enum RfqStatus {
+enum B2bRfqStatus {
   NEW
   CONTACTED
   QUOTED
   WON
   LOST
+  CANCELLED
 }
 
 model Branch {
@@ -96,6 +97,7 @@ model User {
   branchId     String?  @map("branch_id")
   branch       Branch?  @relation(fields: [branchId], references: [id])
   orders       Order[]
+  b2bRfqs      B2bRfq[]
   createdAt    DateTime @default(now()) @map("created_at")
 
   @@map("users")
@@ -219,18 +221,24 @@ model TrafficLog {
 
 model B2bRfq {
   id               String       @id @default(uuid())
+  rfqCode          String       @unique @map("rfq_code")
+  userId           String?      @map("user_id")
+  user             User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
   companyName      String       @map("company_name")
   contactName      String       @map("contact_name")
   email            String
   phone            String
   businessType     BusinessType @map("business_type")
   expectedVolume   String       @map("expected_volume")
-  productInterests Json?        @map("product_interests")
+  productInterests String[]     @default([]) @map("product_interests")
   notes            String?
-  status           RfqStatus    @default(NEW)
+  adminNote        String?      @map("admin_note")
+  status           B2bRfqStatus @default(NEW)
   createdAt        DateTime     @default(now()) @map("created_at")
   updatedAt        DateTime     @updatedAt @map("updated_at")
 
   @@index([status, createdAt])
+  @@index([userId])
+  @@index([email])
   @@map("b2b_rfqs")
 }

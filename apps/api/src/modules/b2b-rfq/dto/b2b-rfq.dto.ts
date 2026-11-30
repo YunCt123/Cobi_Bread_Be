@@ -1,8 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { BusinessType, RfqStatus } from '@prisma/client';
+import { B2bRfqStatus, BusinessType } from '@prisma/client';
 import { Type } from 'class-transformer';
 import {
-  Allow,
+  IsArray,
   IsEmail,
   IsEnum,
   IsInt,
@@ -48,12 +48,14 @@ export class CreateB2bRfqDto {
   expectedVolume!: string;
 
   @ApiPropertyOptional({
-    description: 'Danh sách hoặc mô tả các dòng sản phẩm sỉ quan tâm',
-    example: ['Bánh Mì Kem Tươi', 'Croissant Bơ Pháp'],
+    description: 'Danh sách các dòng sản phẩm sỉ quan tâm',
+    type: [String],
+    example: ['Bánh Mì Đông Lạnh B2B', 'Bánh Mì Que'],
   })
   @IsOptional()
-  @Allow()
-  productInterests?: unknown;
+  @IsArray()
+  @IsString({ each: true })
+  productInterests?: string[];
 
   @ApiPropertyOptional({ example: 'Cần giao hàng lúc 6h sáng mỗi ngày' })
   @IsOptional()
@@ -63,10 +65,10 @@ export class CreateB2bRfqDto {
 }
 
 export class QueryB2bRfqDto {
-  @ApiPropertyOptional({ enum: RfqStatus })
+  @ApiPropertyOptional({ enum: B2bRfqStatus })
   @IsOptional()
-  @IsEnum(RfqStatus)
-  status?: RfqStatus;
+  @IsEnum(B2bRfqStatus)
+  status?: B2bRfqStatus;
 
   @ApiPropertyOptional({ default: 1, minimum: 1 })
   @IsOptional()
@@ -84,8 +86,27 @@ export class QueryB2bRfqDto {
   limit?: number;
 }
 
+export class TrackB2bRfqDto {
+  @ApiProperty({ example: 'RFQ-20261130-1234' })
+  @IsString()
+  @IsNotEmpty()
+  code!: string;
+
+  @ApiProperty({ example: 'procurement@example.com' })
+  @IsEmail()
+  email!: string;
+}
+
 export class UpdateB2bRfqStatusDto {
-  @ApiProperty({ enum: RfqStatus, example: RfqStatus.CONTACTED })
-  @IsEnum(RfqStatus)
-  status!: RfqStatus;
+  @ApiProperty({ enum: B2bRfqStatus, example: B2bRfqStatus.QUOTED })
+  @IsEnum(B2bRfqStatus)
+  status!: B2bRfqStatus;
+
+  @ApiPropertyOptional({
+    example: 'Đã gửi báo giá sỉ qua email (chiết khấu 15% cho hợp đồng quý).',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  adminNote?: string;
 }
