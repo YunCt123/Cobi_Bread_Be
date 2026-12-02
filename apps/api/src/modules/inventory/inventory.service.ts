@@ -4,8 +4,9 @@ import {
   BadRequestException,
   ForbiddenException,
 } from '@nestjs/common';
-import { Prisma, Role } from '@prisma/client';
+import { BatchStatus, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { RealtimeService } from '../realtime/realtime.service.js';
 import { QueryBatchesDto } from './dto/query-batches.dto.js';
 import { CreateBatchDto } from './dto/create-batch.dto.js';
 import { UpdateBatchDto } from './dto/update-batch.dto.js';
@@ -13,7 +14,10 @@ import { AvailabilityQueryDto } from './dto/availability-query.dto.js';
 
 @Injectable()
 export class InventoryService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly realtimeService: RealtimeService,
+  ) {}
 
   async findBatches(
     query: QueryBatchesDto,
@@ -34,6 +38,10 @@ export class InventoryService {
 
     if (query.productId) {
       where.productId = query.productId;
+    }
+
+    if (query.status) {
+      where.status = query.status;
     }
 
     if (query.expiringWithinDays !== undefined) {
@@ -71,6 +79,14 @@ export class InventoryService {
             name: true,
             nameEn: true,
             city: true,
+            region: true,
+          },
+        },
+        receivedBy: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
           },
         },
       },
@@ -128,12 +144,13 @@ export class InventoryService {
       );
     }
 
-    return this.prisma.inventoryBatch.create({
+    const created = await this.prisma.inventoryBatch.create({
       data: {
         branchId: targetBranchId,
         productId: dto.productId,
         batchCode: dto.batchCode.trim(),
         quantity: dto.quantity,
+        status: dto.status ?? BatchStatus.AVAILABLE,
         manufacturedAt,
         expiresAt,
       },
@@ -142,6 +159,70 @@ export class InventoryService {
         branch: true,
       },
     });
+
+    this.realtimeService.emitInventoryUpdated({
+      branchId: created.branchId,
+      productId: created.productId,
+      action: 'created',
+    });
+
+    return created;
+  }
+
+  async receiveBatch(
+    id: string,
+    userRole: Role,
+    userId: string,
+    userBranchId?: string | null,
+  ) {
+    const existing = await this.prisma.inventoryBatch.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Không tìm thấy lô hàng với ID: ${id}`);
+    }
+
+    if (userRole === Role.BRANCH_MANAGER) {
+      if (!userBranchId || existing.branchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền xác nhận nhận hàng cho chi nhánh của mình',
+        );
+      }
+    }
+
+    if (existing.status === BatchStatus.AVAILABLE) {
+      throw new BadRequestException(
+        'Lô hàng này đã ở trạng thái AVAILABLE (đã xác nhận nhận hàng)',
+      );
+    }
+
+    const updated = await this.prisma.inventoryBatch.update({
+      where: { id },
+      data: {
+        status: BatchStatus.AVAILABLE,
+        receivedAt: new Date(),
+        receivedById: userId,
+      },
+      include: {
+        product: true,
+        branch: true,
+        receivedBy: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+          },
+        },
+      },
+    });
+
+    this.realtimeService.emitInventoryUpdated({
+      branchId: updated.branchId,
+      productId: updated.productId,
+      action: 'received',
+    });
+
+    return updated;
   }
 
   async updateBatch(
@@ -179,7 +260,7 @@ export class InventoryService {
       );
     }
 
-    return this.prisma.inventoryBatch.update({
+    const updated = await this.prisma.inventoryBatch.update({
       where: { id },
       data: {
         ...(dto.quantity !== undefined && { quantity: dto.quantity }),
@@ -191,6 +272,14 @@ export class InventoryService {
         branch: true,
       },
     });
+
+    this.realtimeService.emitInventoryUpdated({
+      branchId: updated.branchId,
+      productId: updated.productId,
+      action: 'updated',
+    });
+
+    return updated;
   }
 
   async removeBatch(
@@ -218,6 +307,12 @@ export class InventoryService {
       where: { id },
     });
 
+    this.realtimeService.emitInventoryUpdated({
+      branchId: existing.branchId,
+      productId: existing.productId,
+      action: 'deleted',
+    });
+
     return {
       deleted: true,
       id,
@@ -225,53 +320,147 @@ export class InventoryService {
   }
 
   async getAvailability(query: AvailabilityQueryDto) {
-    const { branchId, productId } = query;
+    const branchId = query.branchId?.trim();
+    const productId = query.productId?.trim();
 
-    const [branch, product] = await Promise.all([
-      this.prisma.branch.findUnique({ where: { id: branchId } }),
-      this.prisma.product.findUnique({ where: { id: productId } }),
-    ]);
+    if (!branchId) {
+      throw new BadRequestException('branchId là bắt buộc');
+    }
 
+    const now = new Date();
+
+    // Case 1: Có productId -> giữ nguyên response chi tiết từng lô FEFO (tương thích ngược)
+    if (productId) {
+      const [branch, product] = await Promise.all([
+        this.prisma.branch.findUnique({ where: { id: branchId } }),
+        this.prisma.product.findUnique({ where: { id: productId } }),
+      ]);
+
+      if (!branch) {
+        throw new NotFoundException(
+          `Không tìm thấy chi nhánh với ID: ${branchId}`,
+        );
+      }
+      if (!product) {
+        throw new NotFoundException(
+          `Không tìm thấy sản phẩm với ID: ${productId}`,
+        );
+      }
+
+      const batches = await this.prisma.inventoryBatch.findMany({
+        where: {
+          branchId,
+          productId,
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: now },
+        },
+        orderBy: { expiresAt: 'asc' },
+      });
+
+      const totalAvailable = batches.reduce((sum, b) => sum + b.quantity, 0);
+
+      return {
+        branchId,
+        branchName:
+          query.lang === 'en' && branch.nameEn ? branch.nameEn : branch.name,
+        productId,
+        productName: product.name,
+        sku: product.sku,
+        productQuantity: product.quantity,
+        totalAvailable,
+        batchesCount: batches.length,
+        earliestExpiry: batches[0]?.expiresAt ?? null,
+        activeBatches: batches.map((b) => ({
+          id: b.id,
+          batchCode: b.batchCode,
+          quantity: b.quantity,
+          expiresAt: b.expiresAt,
+        })),
+      };
+    }
+
+    // Case 2: Chỉ có branchId (không có productId) -> dùng groupBy tổng hợp tồn kho AVAILABLE theo sản phẩm
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: branchId },
+    });
     if (!branch) {
       throw new NotFoundException(
         `Không tìm thấy chi nhánh với ID: ${branchId}`,
       );
     }
-    if (!product) {
-      throw new NotFoundException(
-        `Không tìm thấy sản phẩm với ID: ${productId}`,
-      );
-    }
 
-    const now = new Date();
-    const batches = await this.prisma.inventoryBatch.findMany({
+    const filterProductIds = query.productIds
+      ? Array.from(
+          new Set(
+            query.productIds
+              .split(',')
+              .map((id) => id.trim())
+              .filter(Boolean),
+          ),
+        )
+      : [];
+
+    const grouped = await this.prisma.inventoryBatch.groupBy({
+      by: ['productId'],
       where: {
         branchId,
-        productId,
+        status: BatchStatus.AVAILABLE,
         quantity: { gt: 0 },
         expiresAt: { gt: now },
+        ...(filterProductIds.length > 0 && {
+          productId: { in: filterProductIds },
+        }),
       },
-      orderBy: { expiresAt: 'asc' },
+      _sum: {
+        quantity: true,
+      },
+      _count: {
+        _all: true,
+      },
+      _min: {
+        expiresAt: true,
+      },
     });
 
-    const totalAvailable = batches.reduce((sum, b) => sum + b.quantity, 0);
+    const groupedMap = new Map(
+      grouped.map((row) => [
+        row.productId,
+        {
+          availableQty: row._sum.quantity ?? 0,
+          batchesCount: row._count._all,
+          earliestExpiry: row._min.expiresAt ?? null,
+        },
+      ]),
+    );
+
+    const targetProductIds =
+      filterProductIds.length > 0
+        ? filterProductIds
+        : grouped.map((row) => row.productId);
+
+    const availabilityMap: Record<string, number> = {};
+    const items = targetProductIds.map((pid) => {
+      const entry = groupedMap.get(pid);
+      const availableQty = entry?.availableQty ?? 0;
+      availabilityMap[pid] = availableQty;
+
+      return {
+        productId: pid,
+        availableQty,
+        isOutOfStock: availableQty <= 0,
+        batchesCount: entry?.batchesCount ?? 0,
+        earliestExpiry: entry?.earliestExpiry ?? null,
+      };
+    });
 
     return {
-      branchId,
-      branchName: branch.name,
-      productId,
-      productName: product.name,
-      sku: product.sku,
-      productQuantity: product.quantity,
-      totalAvailable,
-      batchesCount: batches.length,
-      earliestExpiry: batches[0]?.expiresAt ?? null,
-      activeBatches: batches.map((b) => ({
-        id: b.id,
-        batchCode: b.batchCode,
-        quantity: b.quantity,
-        expiresAt: b.expiresAt,
-      })),
+      branchId: branch.id,
+      branchName:
+        query.lang === 'en' && branch.nameEn ? branch.nameEn : branch.name,
+      region: branch.region,
+      items,
+      availabilityMap,
     };
   }
 
@@ -282,6 +471,7 @@ export class InventoryService {
     const [expiringBatches, lowStockProducts] = await Promise.all([
       this.prisma.inventoryBatch.findMany({
         where: {
+          status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: {
             gte: now,

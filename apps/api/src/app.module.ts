@@ -13,11 +13,13 @@ import { AnalyticsModule } from './modules/analytics/analytics.module.js';
 import { UploadsModule } from './modules/uploads/uploads.module.js';
 import { N8nModule } from './modules/n8n/n8n.module.js';
 import { B2bRfqModule } from './modules/b2b-rfq/b2b-rfq.module.js';
+import { RealtimeModule } from './modules/realtime/realtime.module.js';
 
 @Module({
   imports: [
     PrismaModule,
     N8nModule,
+    RealtimeModule,
     AuthModule,
     BranchesModule,
     CategoriesModule,

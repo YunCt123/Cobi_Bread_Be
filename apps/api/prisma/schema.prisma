@@ -31,9 +31,12 @@ enum OrderStatus {
 
 enum PaymentMethod {
   COD
-  VNPAY
-  MOMO
   BANK_TRANSFER
+}
+
+enum BatchStatus {
+  IN_TRANSIT
+  AVAILABLE
 }
 
 enum PaymentStatus {
@@ -73,6 +76,9 @@ model Branch {
   addressEn        String?          @map("address_en")
   city             String
   cityEn           String?          @map("city_en")
+  region           String           @default("Hồ Chí Minh")
+  latitude         Float?
+  longitude        Float?
   openHours        String           @map("open_hours")
   phone            String
   mapEmbedUrl      String?          @map("map_embed_url")
@@ -82,23 +88,25 @@ model Branch {
   orders           Order[]
   createdAt        DateTime         @default(now()) @map("created_at")
 
+  @@index([region])
   @@map("branches")
 }
 
 model User {
-  id           String   @id @default(uuid())
-  email        String   @unique
-  passwordHash String   @map("password_hash")
-  fullName     String   @map("full_name")
-  phone        String?
-  isActive     Boolean  @default(true) @map("is_active")
-  addresses    Json?
-  role         Role     @default(CUSTOMER)
-  branchId     String?  @map("branch_id")
-  branch       Branch?  @relation(fields: [branchId], references: [id])
-  orders       Order[]
-  b2bRfqs      B2bRfq[]
-  createdAt    DateTime @default(now()) @map("created_at")
+  id              String           @id @default(uuid())
+  email           String           @unique
+  passwordHash    String           @map("password_hash")
+  fullName        String           @map("full_name")
+  phone           String?
+  isActive        Boolean          @default(true) @map("is_active")
+  addresses       Json?
+  role            Role             @default(CUSTOMER)
+  branchId        String?          @map("branch_id")
+  branch          Branch?          @relation(fields: [branchId], references: [id])
+  orders          Order[]
+  b2bRfqs         B2bRfq[]
+  receivedBatches InventoryBatch[] @relation("ReceivedInventoryBatches")
+  createdAt       DateTime         @default(now()) @map("created_at")
 
   @@map("users")
 }
@@ -158,13 +166,18 @@ model InventoryBatch {
   product        Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
   batchCode      String      @map("batch_code")
   quantity       Int
+  status         BatchStatus @default(AVAILABLE)
   manufacturedAt DateTime    @map("manufactured_at")
   expiresAt      DateTime    @map("expires_at")
+  receivedAt     DateTime?   @map("received_at")
+  receivedById   String?     @map("received_by_id")
+  receivedBy     User?       @relation("ReceivedInventoryBatches", fields: [receivedById], references: [id], onDelete: SetNull)
   orderItems     OrderItem[]
   createdAt      DateTime    @default(now()) @map("created_at")
   updatedAt      DateTime    @updatedAt @map("updated_at")
 
   @@index([branchId, productId, expiresAt])
+  @@index([branchId, productId, status, expiresAt])
   @@map("inventory_batches")
 }
 
@@ -179,6 +192,8 @@ model Order {
   paymentMethod   PaymentMethod @map("payment_method")
   paymentStatus   PaymentStatus @default(UNPAID) @map("payment_status")
   deliveryType    DeliveryType  @map("delivery_type")
+  customerEmail   String?       @map("customer_email")
+  discountAmount  Int           @default(0) @map("discount_amount")
   totalAmount     Int           @map("total_amount")
   shippingAddress Json          @map("shipping_address")
   note            String?       @db.Text

@@ -7,6 +7,7 @@ import {
 import { B2bRfqStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
+import { RealtimeService } from '../realtime/realtime.service.js';
 import {
   CreateB2bRfqDto,
   QueryB2bRfqDto,
@@ -18,6 +19,7 @@ export class B2bRfqService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly n8nService: N8nService,
+    private readonly realtimeService: RealtimeService,
   ) {}
 
   private generateRfqCode(): string {
@@ -59,6 +61,12 @@ export class B2bRfqService {
       notes: rfq.notes,
       status: rfq.status,
       createdAt: rfq.createdAt,
+    });
+
+    this.realtimeService.emitB2bCreated({
+      rfqId: rfq.id,
+      rfqCode: rfq.rfqCode,
+      userId: rfq.userId ?? null,
     });
 
     return rfq;
@@ -128,10 +136,19 @@ export class B2bRfqService {
       );
     }
 
-    return this.prisma.b2bRfq.update({
+    const updated = await this.prisma.b2bRfq.update({
       where: { id },
       data: { status: B2bRfqStatus.CANCELLED },
     });
+
+    this.realtimeService.emitB2bUpdated({
+      rfqId: updated.id,
+      rfqCode: updated.rfqCode,
+      status: updated.status,
+      userId: updated.userId ?? null,
+    });
+
+    return updated;
   }
 
   async findAll(query: QueryB2bRfqDto) {
@@ -172,7 +189,7 @@ export class B2bRfqService {
       );
     }
 
-    return this.prisma.b2bRfq.update({
+    const updated = await this.prisma.b2bRfq.update({
       where: { id },
       data: {
         status: dto.status,
@@ -181,5 +198,14 @@ export class B2bRfqService {
         }),
       },
     });
+
+    this.realtimeService.emitB2bUpdated({
+      rfqId: updated.id,
+      rfqCode: updated.rfqCode,
+      status: updated.status,
+      userId: updated.userId ?? null,
+    });
+
+    return updated;
   }
 }

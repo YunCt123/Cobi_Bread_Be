@@ -50,7 +50,7 @@ export class InventoryController {
   @Get('availability')
   @ApiOperation({
     summary:
-      'Kiểm tra tồn kho khả dụng (chưa hết hạn) của sản phẩm tại chi nhánh (Public)',
+      'Kiểm tra tồn kho khả dụng (status=AVAILABLE, chưa hết hạn) theo chi nhánh (hỗ trợ 1 productId, nhiều productIds phân tách dấu phẩy, hoặc toàn bộ sản phẩm của chi nhánh) (Public)',
   })
   async getAvailability(@Query() query: AvailabilityQueryDto) {
     return this.inventoryService.getAvailability(query);
@@ -88,6 +88,26 @@ export class InventoryController {
     return this.inventoryService.createBatch(
       dto,
       user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Patch('batches/:id/receive')
+  @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Xác nhận chi nhánh đã nhận lô hàng (chuyển IN_TRANSIT -> AVAILABLE, ghi nhận receivedAt & receivedById)',
+  })
+  async receiveBatch(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.inventoryService.receiveBatch(
+      id,
+      user.role as Role,
+      user.userId,
       user.branchId,
     );
   }

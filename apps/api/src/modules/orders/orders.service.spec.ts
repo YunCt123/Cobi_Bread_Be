@@ -2,8 +2,10 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ValidationPipe,
 } from '@nestjs/common';
 import {
+  BatchStatus,
   DeliveryType,
   OrderStatus,
   PaymentMethod,
@@ -12,11 +14,17 @@ import {
   StorageType,
 } from '@prisma/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { CreateOrderDto } from './dto/create-order.dto.js';
 import { OrdersService } from './orders.service.js';
 
 describe('OrdersService', () => {
   let service: OrdersService;
   let n8nMock: { emit: ReturnType<typeof vi.fn> };
+  let realtimeMock: {
+    emitOrderCreated: ReturnType<typeof vi.fn>;
+    emitOrderUpdated: ReturnType<typeof vi.fn>;
+    emitInventoryUpdated: ReturnType<typeof vi.fn>;
+  };
   let txMock: {
     branch: { findUnique: ReturnType<typeof vi.fn> };
     product: {
@@ -39,6 +47,7 @@ describe('OrdersService', () => {
   let prismaMock: {
     $transaction: ReturnType<typeof vi.fn>;
     branch: { findUnique: ReturnType<typeof vi.fn> };
+    inventoryBatch: { findMany: ReturnType<typeof vi.fn> };
     order: {
       findMany: ReturnType<typeof vi.fn>;
       findUnique: ReturnType<typeof vi.fn>;
@@ -71,6 +80,7 @@ describe('OrdersService', () => {
         cb(txMock),
       ),
       branch: { findUnique: vi.fn() },
+      inventoryBatch: { findMany: vi.fn().mockResolvedValue([]) },
       order: {
         findMany: vi.fn(),
         findUnique: vi.fn(),
@@ -80,25 +90,126 @@ describe('OrdersService', () => {
     n8nMock = {
       emit: vi.fn().mockResolvedValue(undefined),
     };
-    service = new OrdersService(prismaMock as any, n8nMock as any);
+    realtimeMock = {
+      emitOrderCreated: vi.fn(),
+      emitOrderUpdated: vi.fn(),
+      emitInventoryUpdated: vi.fn(),
+    };
+    service = new OrdersService(
+      prismaMock as any,
+      n8nMock as any,
+      realtimeMock as any,
+    );
   });
 
-  it('createOrder should allow placing order WITHOUT branchId and without blocking on stock', async () => {
+  it('CreateOrderDto should only accept COD or BANK_TRANSFER and require branchId & valid customerEmail', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, transform: true });
+
+    const validCod = await pipe.transform(
+      {
+        branchId: 'branch-q7',
+        items: [{ productId: 'prod-1', quantity: 2 }],
+        paymentMethod: 'COD',
+        deliveryType: 'EXPRESS_NOW',
+        customerEmail: 'buyer@cobibread.vn',
+        discountAmount: 10000,
+        shippingAddress: { recipientName: 'An', phone: '0909111222', address: 'Q7' },
+      },
+      { type: 'body', metatype: CreateOrderDto },
+    );
+    expect(validCod.paymentMethod).toBe(PaymentMethod.COD);
+    expect(validCod.discountAmount).toBe(10000);
+
+    const validBank = await pipe.transform(
+      {
+        branchId: 'branch-q7',
+        items: [{ productId: 'prod-1', quantity: 1 }],
+        paymentMethod: 'BANK_TRANSFER',
+        deliveryType: 'PICKUP',
+        customerEmail: 'buyer@cobibread.vn',
+        shippingAddress: { recipientName: 'An', phone: '0909111222', address: 'Q7' },
+      },
+      { type: 'body', metatype: CreateOrderDto },
+    );
+    expect(validBank.paymentMethod).toBe(PaymentMethod.BANK_TRANSFER);
+
+    await expect(
+      pipe.transform(
+        {
+          branchId: 'branch-q7',
+          items: [{ productId: 'prod-1', quantity: 1 }],
+          paymentMethod: 'VNPAY',
+          deliveryType: 'EXPRESS_NOW',
+          customerEmail: 'buyer@cobibread.vn',
+          shippingAddress: { address: 'Q7' },
+        },
+        { type: 'body', metatype: CreateOrderDto },
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      pipe.transform(
+        {
+          branchId: 'branch-q7',
+          items: [{ productId: 'prod-1', quantity: 1 }],
+          paymentMethod: 'COD',
+          deliveryType: 'EXPRESS_NOW',
+          customerEmail: 'not-an-email',
+          shippingAddress: { address: 'Q7' },
+        },
+        { type: 'body', metatype: CreateOrderDto },
+      ),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('createOrder should deduct AVAILABLE batches in FEFO order and emit rich Telegram + Gmail n8n payload', async () => {
+    txMock.branch.findUnique.mockResolvedValue({
+      id: 'branch-q7',
+      name: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+      address: '69 Hoàng Văn Thái, Q7',
+      isActive: true,
+    });
     txMock.product.findUnique.mockResolvedValue({
       id: 'prod-1',
       name: 'Bánh Mì Kem Tươi',
       price: 30000,
-      quantity: 0,
+      quantity: 20,
       isActive: true,
       storageType: StorageType.FRESH,
     });
+    txMock.inventoryBatch.findMany.mockResolvedValue([
+      { id: 'batch-early', quantity: 2, status: BatchStatus.AVAILABLE },
+      { id: 'batch-later', quantity: 6, status: BatchStatus.AVAILABLE },
+    ]);
+    txMock.inventoryBatch.update.mockResolvedValue({});
+    txMock.product.update.mockResolvedValue({});
     txMock.order.create.mockImplementation(async ({ data }) => ({
       id: 'order-1',
+      createdAt: new Date('2026-12-02T07:00:00.000Z'),
       ...data,
+      branch: {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái, Q7',
+      },
       items: [
         {
           productId: 'prod-1',
-          quantity: 5,
+          batchId: 'batch-early',
+          quantity: 2,
+          unitPrice: 30000,
+          product: {
+            id: 'prod-1',
+            name: 'Bánh Mì Kem Tươi',
+            storageType: StorageType.FRESH,
+          },
+        },
+        {
+          productId: 'prod-1',
+          batchId: 'batch-later',
+          quantity: 3,
           unitPrice: 30000,
           product: {
             id: 'prod-1',
@@ -107,120 +218,231 @@ describe('OrdersService', () => {
           },
         },
       ],
-      branch: null,
     }));
 
     const order = await service.createOrder(
       {
+        branchId: 'branch-q7',
         items: [{ productId: 'prod-1', quantity: 5 }],
-        paymentMethod: PaymentMethod.COD,
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
         deliveryType: DeliveryType.EXPRESS_NOW,
-        shippingAddress: { address: '69 Hoàng Văn Thái' },
+        customerEmail: 'khach@example.com',
+        discountAmount: 15000,
+        shippingAddress: {
+          recipientName: 'Nguyễn Minh',
+          phone: '0909888777',
+          address: '69 Hoàng Văn Thái',
+        },
       },
       'cust-1',
     );
 
-    expect(order.branchId).toBeNull();
-    expect(order.status).toBe(OrderStatus.PENDING);
-    expect(order.totalAmount).toBe(150000);
-    expect(txMock.inventoryBatch.update).not.toHaveBeenCalled();
-    expect(txMock.product.update).not.toHaveBeenCalled();
+    expect(txMock.inventoryBatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-q7',
+          productId: 'prod-1',
+          status: BatchStatus.AVAILABLE,
+        }),
+        orderBy: { expiresAt: 'asc' },
+      }),
+    );
+    expect(txMock.inventoryBatch.update).toHaveBeenNthCalledWith(1, {
+      where: { id: 'batch-early' },
+      data: { quantity: { decrement: 2 } },
+    });
+    expect(txMock.inventoryBatch.update).toHaveBeenNthCalledWith(2, {
+      where: { id: 'batch-later' },
+      data: { quantity: { decrement: 3 } },
+    });
+    expect(order.paymentStatus).toBe(PaymentStatus.UNPAID);
+    expect(order.totalAmount).toBe(135000);
     expect(n8nMock.emit).toHaveBeenCalledWith(
       'order-created',
       expect.objectContaining({
         event: 'order-created',
         orderId: 'order-1',
+        customerName: 'Nguyễn Minh',
+        customerEmail: 'khach@example.com',
+        customerPhone: '0909888777',
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentStatus: PaymentStatus.UNPAID,
+        totalItems: 5,
+        subtotal: 150000,
+        discountAmount: 15000,
+        totalAmount: 135000,
         hasFreshItems: true,
         hasFrozenItems: false,
+        branch: {
+          id: 'branch-q7',
+          name: 'Cobi Bread Tower',
+          region: 'Hồ Chí Minh',
+          address: '69 Hoàng Văn Thái, Q7',
+        },
+        items: [
+          expect.objectContaining({
+            productId: 'prod-1',
+            name: 'Bánh Mì Kem Tươi',
+            quantity: 5,
+            unitPrice: 30000,
+            lineTotal: 150000,
+            remainingBranchStock: 3,
+          }),
+        ],
       }),
     );
-  });
-
-  it('findAll for BRANCH_MANAGER should include own branch orders AND unassigned orders (branchId: null)', async () => {
-    prismaMock.order.findMany.mockResolvedValue([]);
-
-    await service.findAll({}, Role.BRANCH_MANAGER, 'branch-q7');
-
-    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+    expect(realtimeMock.emitOrderCreated).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: expect.objectContaining({
-          OR: [{ branchId: 'branch-q7' }, { branchId: null }],
-        }),
+        orderId: 'order-1',
+        branchId: 'branch-q7',
+        userId: 'cust-1',
       }),
     );
+    expect(realtimeMock.emitInventoryUpdated).toHaveBeenCalledWith({
+      branchId: 'branch-q7',
+      productIds: ['prod-1'],
+      action: 'order_created',
+    });
   });
 
-  it('assignBranch should allow ADMIN to assign any branch and BRANCH_MANAGER to claim unassigned order', async () => {
-    prismaMock.order.findUnique.mockResolvedValue({
-      id: 'order-1',
-      branchId: null,
-      status: OrderStatus.PENDING,
-    });
-    prismaMock.branch.findUnique.mockResolvedValue({
+  it('createOrder should reject with 400 BadRequestException when quantity exceeds AVAILABLE stock at chosen branch', async () => {
+    txMock.branch.findUnique.mockResolvedValue({
       id: 'branch-q7',
       name: 'Cobi Bread Tower',
+      isActive: true,
     });
-    prismaMock.order.update.mockResolvedValue({
-      id: 'order-1',
-      branchId: 'branch-q7',
+    txMock.product.findUnique.mockResolvedValue({
+      id: 'prod-1',
+      name: 'Bánh Mì Kem Tươi',
+      price: 30000,
+      quantity: 50,
+      isActive: true,
+      storageType: StorageType.FRESH,
     });
+    // Chỉ còn 2 bánh AVAILABLE tại chi nhánh (các lô IN_TRANSIT không được tính)
+    txMock.inventoryBatch.findMany.mockResolvedValue([
+      { id: 'batch-1', quantity: 2, status: BatchStatus.AVAILABLE },
+    ]);
 
-    const assigned = await service.assignBranch(
-      'order-1',
-      {},
+    await expect(
+      service.createOrder(
+        {
+          branchId: 'branch-q7',
+          items: [{ productId: 'prod-1', quantity: 5 }],
+          paymentMethod: PaymentMethod.COD,
+          deliveryType: DeliveryType.EXPRESS_NOW,
+          customerEmail: 'khach@example.com',
+          shippingAddress: { address: '69 Hoàng Văn Thái' },
+        },
+        'cust-1',
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(txMock.inventoryBatch.update).not.toHaveBeenCalled();
+    expect(txMock.order.create).not.toHaveBeenCalled();
+  });
+
+  it('findAll for BRANCH_MANAGER should strictly filter own branchId and attach currentBranchRemainingQty', async () => {
+    prismaMock.order.findMany.mockResolvedValue([
+      {
+        id: 'order-1',
+        branchId: 'branch-q7',
+        items: [{ id: 'oi-1', productId: 'prod-1', quantity: 2 }],
+      },
+    ]);
+    prismaMock.inventoryBatch.findMany.mockResolvedValue([
+      { branchId: 'branch-q7', productId: 'prod-1', quantity: 14 },
+    ]);
+
+    const orders = await service.findAll(
+      { branchId: 'branch-hanoi', unassignedOnly: true },
       Role.BRANCH_MANAGER,
       'branch-q7',
     );
 
-    expect(assigned.branchId).toBe('branch-q7');
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { branchId: 'branch-q7' },
+      }),
+    );
+    expect((orders[0].items[0] as any).currentBranchRemainingQty).toBe(14);
   });
 
-  it('assignBranch should forbid BRANCH_MANAGER from assigning to another branch', async () => {
+  it('findOne should forbid BRANCH_MANAGER from viewing another branch or unassigned order (403)', async () => {
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-other',
+      branchId: 'branch-hanoi',
+      userId: 'cust-1',
+      items: [],
+    });
+
     await expect(
-      service.assignBranch(
-        'order-1',
-        { branchId: 'branch-hanoi' },
-        Role.BRANCH_MANAGER,
-        'branch-q7',
-      ),
+      service.findOne('order-other', Role.BRANCH_MANAGER, 'mgr-1', 'branch-q7'),
+    ).rejects.toThrow(ForbiddenException);
+
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-null',
+      branchId: null,
+      userId: 'cust-1',
+      items: [],
+    });
+
+    await expect(
+      service.findOne('order-null', Role.BRANCH_MANAGER, 'mgr-1', 'branch-q7'),
     ).rejects.toThrow(ForbiddenException);
   });
 
-  it('updateStatus -> CONFIRMED should deduct Product.quantity when no FEFO batches exist', async () => {
-    prismaMock.order.findUnique.mockResolvedValue({
+  it('updateStatus should forbid BRANCH_MANAGER on other branch and avoid double-deducting already-batched order on CONFIRMED', async () => {
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-other',
+      userId: 'cust-1',
+      branchId: 'branch-hanoi',
+      status: OrderStatus.PENDING,
+      paymentMethod: PaymentMethod.COD,
+      paymentStatus: PaymentStatus.UNPAID,
+      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 3 }],
+    });
+
+    await expect(
+      service.updateStatus(
+        'order-other',
+        { status: OrderStatus.CONFIRMED },
+        Role.BRANCH_MANAGER,
+        'mgr-q7',
+        'branch-q7',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    prismaMock.order.findUnique.mockResolvedValueOnce({
       id: 'order-1',
       userId: 'cust-1',
       branchId: 'branch-q7',
       status: OrderStatus.PENDING,
       paymentMethod: PaymentMethod.COD,
       paymentStatus: PaymentStatus.UNPAID,
-      items: [{ id: 'oi-1', productId: 'prod-1', batchId: null, quantity: 3, unitPrice: 30000 }],
+      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 3 }],
     });
-    txMock.product.findUnique.mockResolvedValue({
-      id: 'prod-1',
-      name: 'Bánh Mì Kem Tươi',
-      quantity: 10,
-    });
-    txMock.inventoryBatch.findMany.mockResolvedValue([]);
-    txMock.product.update.mockResolvedValue({});
-    txMock.order.update.mockResolvedValue({
+    txMock.order.update.mockResolvedValueOnce({
       id: 'order-1',
+      branchId: 'branch-q7',
       status: OrderStatus.CONFIRMED,
+      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 3 }],
     });
+    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { branchId: 'branch-q7', productId: 'prod-1', quantity: 7 },
+    ]);
 
     const confirmed = await service.updateStatus(
       'order-1',
       { status: OrderStatus.CONFIRMED },
       Role.BRANCH_MANAGER,
-      'mgr-1',
+      'mgr-q7',
       'branch-q7',
     );
 
-    expect(txMock.product.update).toHaveBeenCalledWith({
-      where: { id: 'prod-1' },
-      data: { quantity: { decrement: 3 } },
-    });
+    expect(txMock.inventoryBatch.update).not.toHaveBeenCalled();
     expect(confirmed.status).toBe(OrderStatus.CONFIRMED);
+    expect((confirmed.items[0] as any).currentBranchRemainingQty).toBe(7);
     expect(n8nMock.emit).toHaveBeenCalledWith(
       'order-status',
       expect.objectContaining({
@@ -232,115 +454,12 @@ describe('OrdersService', () => {
     );
   });
 
-  it('updateStatus -> CONFIRMED should deduct FEFO InventoryBatch when batches exist', async () => {
+  it('updateStatus -> CANCELLED should restore FEFO batch stock for orders deducted at creation', async () => {
     prismaMock.order.findUnique.mockResolvedValue({
       id: 'order-1',
       userId: 'cust-1',
       branchId: 'branch-q7',
       status: OrderStatus.PENDING,
-      paymentMethod: PaymentMethod.COD,
-      paymentStatus: PaymentStatus.UNPAID,
-      items: [{ id: 'oi-1', productId: 'prod-1', batchId: null, quantity: 4, unitPrice: 30000 }],
-    });
-    txMock.product.findUnique.mockResolvedValue({
-      id: 'prod-1',
-      name: 'Bánh Mì Kem Tươi',
-      quantity: 10,
-    });
-    txMock.inventoryBatch.findMany.mockResolvedValue([
-      { id: 'batch-exp-1', quantity: 2 },
-      { id: 'batch-exp-2', quantity: 5 },
-    ]);
-    txMock.inventoryBatch.update.mockResolvedValue({});
-    txMock.orderItem.update.mockResolvedValue({});
-    txMock.orderItem.create.mockResolvedValue({});
-    txMock.product.update.mockResolvedValue({});
-    txMock.order.update.mockResolvedValue({
-      id: 'order-1',
-      status: OrderStatus.CONFIRMED,
-    });
-
-    await service.updateStatus(
-      'order-1',
-      { status: OrderStatus.CONFIRMED },
-      Role.ADMIN,
-      'admin-1',
-    );
-
-    expect(txMock.inventoryBatch.update).toHaveBeenNthCalledWith(1, {
-      where: { id: 'batch-exp-1' },
-      data: { quantity: { decrement: 2 } },
-    });
-    expect(txMock.inventoryBatch.update).toHaveBeenNthCalledWith(2, {
-      where: { id: 'batch-exp-2' },
-      data: { quantity: { decrement: 2 } },
-    });
-    expect(txMock.orderItem.update).toHaveBeenCalledWith({
-      where: { id: 'oi-1' },
-      data: { batchId: 'batch-exp-1', quantity: 2 },
-    });
-    expect(txMock.orderItem.create).toHaveBeenCalled();
-  });
-
-  it('updateStatus -> CONFIRMED should throw BadRequestException if both batches and Product.quantity are insufficient', async () => {
-    prismaMock.order.findUnique.mockResolvedValue({
-      id: 'order-1',
-      userId: 'cust-1',
-      branchId: null,
-      status: OrderStatus.PENDING,
-      paymentMethod: PaymentMethod.COD,
-      paymentStatus: PaymentStatus.UNPAID,
-      items: [{ id: 'oi-1', productId: 'prod-1', batchId: null, quantity: 10, unitPrice: 30000 }],
-    });
-    txMock.product.findUnique.mockResolvedValue({
-      id: 'prod-1',
-      name: 'Bánh Mì Kem Tươi',
-      quantity: 2,
-    });
-
-    await expect(
-      service.updateStatus(
-        'order-1',
-        { status: OrderStatus.CONFIRMED },
-        Role.ADMIN,
-        'admin-1',
-      ),
-    ).rejects.toThrow(BadRequestException);
-  });
-
-  it('updateStatus -> CANCELLED should allow CUSTOMER on PENDING order without touching stock', async () => {
-    prismaMock.order.findUnique.mockResolvedValue({
-      id: 'order-1',
-      userId: 'cust-1',
-      branchId: null,
-      status: OrderStatus.PENDING,
-      paymentMethod: PaymentMethod.COD,
-      paymentStatus: PaymentStatus.UNPAID,
-      items: [{ id: 'oi-1', productId: 'prod-1', batchId: null, quantity: 3 }],
-    });
-    txMock.order.update.mockResolvedValue({
-      id: 'order-1',
-      status: OrderStatus.CANCELLED,
-    });
-
-    const updated = await service.updateStatus(
-      'order-1',
-      { status: OrderStatus.CANCELLED },
-      Role.CUSTOMER,
-      'cust-1',
-    );
-
-    expect(txMock.inventoryBatch.update).not.toHaveBeenCalled();
-    expect(txMock.product.update).not.toHaveBeenCalled();
-    expect(updated.status).toBe(OrderStatus.CANCELLED);
-  });
-
-  it('updateStatus -> CANCELLED on CONFIRMED order should restore Product.quantity and InventoryBatch', async () => {
-    prismaMock.order.findUnique.mockResolvedValue({
-      id: 'order-1',
-      userId: 'cust-1',
-      branchId: 'branch-q7',
-      status: OrderStatus.CONFIRMED,
       paymentMethod: PaymentMethod.COD,
       paymentStatus: PaymentStatus.UNPAID,
       items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 3 }],
@@ -349,14 +468,16 @@ describe('OrdersService', () => {
     txMock.product.update.mockResolvedValue({});
     txMock.order.update.mockResolvedValue({
       id: 'order-1',
+      branchId: 'branch-q7',
       status: OrderStatus.CANCELLED,
+      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 3 }],
     });
 
     await service.updateStatus(
       'order-1',
       { status: OrderStatus.CANCELLED },
-      Role.ADMIN,
-      'admin-1',
+      Role.CUSTOMER,
+      'cust-1',
     );
 
     expect(txMock.inventoryBatch.update).toHaveBeenCalledWith({
