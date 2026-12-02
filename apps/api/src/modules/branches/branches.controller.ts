@@ -19,7 +19,11 @@ import {
 } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
 import { BranchesService } from './branches.service.js';
-import { CreateBranchDto, UpdateBranchDto } from './dto/branch.dto.js';
+import {
+  CreateBranchDto,
+  QueryBranchesDto,
+  UpdateBranchDto,
+} from './dto/branch.dto.js';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../../common/guards/roles.guard.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
@@ -29,11 +33,22 @@ import { Roles } from '../../common/decorators/roles.decorator.js';
 export class BranchesController {
   constructor(private readonly branchesService: BranchesService) {}
 
-  @Get()
-  @ApiOperation({ summary: 'Danh sách chi nhánh (hỗ trợ song ngữ ?lang=vi|en)' })
+  @Get('regions')
+  @ApiOperation({
+    summary: 'Danh sách các vùng/khu vực và chi nhánh thuộc từng vùng (Public)',
+  })
   @ApiQuery({ name: 'lang', required: false, enum: ['vi', 'en'] })
-  async findAll(@Query('lang') lang?: string) {
-    return this.branchesService.findAll(lang);
+  async getRegions(@Query('lang') lang?: string) {
+    return this.branchesService.getRegions(lang);
+  }
+
+  @Get()
+  @ApiOperation({
+    summary:
+      'Danh sách chi nhánh (hỗ trợ ?lang=vi|en, ?region=..., ?lat=...&lng=... sắp xếp gần nhất trước)',
+  })
+  async findAll(@Query() query: QueryBranchesDto) {
+    return this.branchesService.findAll(query);
   }
 
   @Get(':id')

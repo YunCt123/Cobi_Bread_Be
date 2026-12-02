@@ -2,17 +2,21 @@ import {
   BadRequestException,
   ForbiddenException,
   NotFoundException,
+  ValidationPipe,
 } from '@nestjs/common';
-import { Role } from '@prisma/client';
+import { BatchStatus, Role } from '@prisma/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AvailabilityQueryDto } from './dto/availability-query.dto.js';
 import { InventoryService } from './inventory.service.js';
 
 describe('InventoryService', () => {
   let service: InventoryService;
+  let realtimeMock: { emitInventoryUpdated: ReturnType<typeof vi.fn> };
   let prismaMock: {
     inventoryBatch: {
       findMany: ReturnType<typeof vi.fn>;
       findUnique: ReturnType<typeof vi.fn>;
+      groupBy: ReturnType<typeof vi.fn>;
       create: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
       delete: ReturnType<typeof vi.fn>;
@@ -30,6 +34,9 @@ describe('InventoryService', () => {
     productId: 'prod-1',
     batchCode: 'BATCH-001',
     quantity: 20,
+    status: BatchStatus.AVAILABLE,
+    receivedAt: null,
+    receivedById: null,
     manufacturedAt: new Date('2026-11-28T00:00:00.000Z'),
     expiresAt: new Date('2026-12-03T00:00:00.000Z'),
   };
@@ -39,6 +46,7 @@ describe('InventoryService', () => {
       inventoryBatch: {
         findMany: vi.fn(),
         findUnique: vi.fn(),
+        groupBy: vi.fn(),
         create: vi.fn(),
         update: vi.fn(),
         delete: vi.fn(),
@@ -49,7 +57,10 @@ describe('InventoryService', () => {
         findMany: vi.fn(),
       },
     };
-    service = new InventoryService(prismaMock as any);
+    realtimeMock = {
+      emitInventoryUpdated: vi.fn(),
+    };
+    service = new InventoryService(prismaMock as any, realtimeMock as any);
   });
 
   it('findBatches should enforce branchId for BRANCH_MANAGER', async () => {
@@ -154,6 +165,7 @@ describe('InventoryService', () => {
     expect(prismaMock.inventoryBatch.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
+          status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: expect.objectContaining({
             gte: expect.any(Date),
@@ -170,5 +182,214 @@ describe('InventoryService', () => {
     expect(result.expiringBatches).toEqual(expiring);
     expect(result.lowStockProducts).toEqual(lowStock);
     expect(result.generatedAt).toEqual(expect.any(String));
+  });
+
+  it('IN_TRANSIT batch should NOT count in getAvailability until receiveBatch marks it AVAILABLE', async () => {
+    prismaMock.branch.findUnique.mockResolvedValue({
+      id: 'branch-q7',
+      name: 'Cobi Bread Tower',
+    });
+    prismaMock.product.findUnique.mockResolvedValue({
+      id: 'prod-1',
+      name: 'Bánh Mì Kem Tươi',
+      sku: 'CB-01',
+      quantity: 20,
+    });
+
+    // 1. Trước khi nhận hàng (chỉ có lô IN_TRANSIT -> truy vấn status: AVAILABLE trả về [])
+    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([]);
+    const beforeReceive = await service.getAvailability({
+      branchId: 'branch-q7',
+      productId: 'prod-1',
+    });
+    expect(prismaMock.inventoryBatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-q7',
+          productId: 'prod-1',
+          status: BatchStatus.AVAILABLE,
+        }),
+      }),
+    );
+    expect(beforeReceive.totalAvailable).toBe(0);
+
+    // 2. Quản lý chi nhánh xác nhận nhận hàng (IN_TRANSIT -> AVAILABLE)
+    const inTransitBatch = { ...sampleBatch, status: BatchStatus.IN_TRANSIT };
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce(inTransitBatch);
+    prismaMock.inventoryBatch.update.mockResolvedValueOnce({
+      ...inTransitBatch,
+      status: BatchStatus.AVAILABLE,
+      receivedAt: new Date(),
+      receivedById: 'mgr-q7',
+    });
+
+    const received = await service.receiveBatch(
+      'batch-1',
+      Role.BRANCH_MANAGER,
+      'mgr-q7',
+      'branch-q7',
+    );
+    expect(received.status).toBe(BatchStatus.AVAILABLE);
+    expect(received.receivedById).toBe('mgr-q7');
+    expect(realtimeMock.emitInventoryUpdated).toHaveBeenCalledWith({
+      branchId: 'branch-q7',
+      productId: 'prod-1',
+      action: 'received',
+    });
+
+    // 3. Sau khi nhận hàng, tồn khả dụng được cộng 20
+    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([sampleBatch]);
+    const afterReceive = await service.getAvailability({
+      branchId: 'branch-q7',
+      productId: 'prod-1',
+    });
+    expect(afterReceive.totalAvailable).toBe(20);
+  });
+
+  it('receiveBatch should forbid wrong branch (403) and reject already AVAILABLE batch (400)', async () => {
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce({
+      ...sampleBatch,
+      status: BatchStatus.IN_TRANSIT,
+    });
+    await expect(
+      service.receiveBatch(
+        'batch-1',
+        Role.BRANCH_MANAGER,
+        'mgr-other',
+        'branch-other',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce(sampleBatch);
+    await expect(
+      service.receiveBatch('batch-1', Role.ADMIN, 'admin-1'),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('AvailabilityQueryDto should allow branchId + lang without productId and support productIds', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, transform: true });
+
+    const branchOnlyQuery = (await pipe.transform(
+      { branchId: '7def3842-0cc6-4acf-8f23-dbafc5626786', lang: 'vi' },
+      { type: 'query', metatype: AvailabilityQueryDto },
+    )) as AvailabilityQueryDto;
+
+    expect(branchOnlyQuery).toEqual({
+      branchId: '7def3842-0cc6-4acf-8f23-dbafc5626786',
+      lang: 'vi',
+    });
+
+    const multiProductQuery = (await pipe.transform(
+      {
+        branchId: '7def3842-0cc6-4acf-8f23-dbafc5626786',
+        productIds: 'prod-1,prod-2',
+        lang: 'en',
+      },
+      { type: 'query', metatype: AvailabilityQueryDto },
+    )) as AvailabilityQueryDto;
+
+    expect(multiProductQuery.productIds).toBe('prod-1,prod-2');
+    expect(multiProductQuery.lang).toBe('en');
+  });
+
+  it('getAvailability without productId should aggregate AVAILABLE stock per product via groupBy', async () => {
+    const earliest = new Date('2026-12-05T00:00:00.000Z');
+    prismaMock.branch.findUnique.mockResolvedValue({
+      id: 'branch-q7',
+      name: 'Cobi Bread Tower',
+      nameEn: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+    });
+    prismaMock.inventoryBatch.groupBy.mockResolvedValue([
+      {
+        productId: 'prod-1',
+        _sum: { quantity: 25 },
+        _count: { _all: 2 },
+        _min: { expiresAt: earliest },
+      },
+    ]);
+
+    const res = await service.getAvailability({
+      branchId: 'branch-q7',
+      lang: 'vi',
+    });
+
+    expect(prismaMock.inventoryBatch.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        by: ['productId'],
+        where: expect.objectContaining({
+          branchId: 'branch-q7',
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: expect.any(Date) },
+        }),
+      }),
+    );
+    expect(res).toEqual({
+      branchId: 'branch-q7',
+      branchName: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+      items: [
+        {
+          productId: 'prod-1',
+          availableQty: 25,
+          isOutOfStock: false,
+          batchesCount: 2,
+          earliestExpiry: earliest,
+        },
+      ],
+      availabilityMap: {
+        'prod-1': 25,
+      },
+    });
+  });
+
+  it('getAvailability with productIds should filter requested products and return 0 for out-of-stock / IN_TRANSIT-only products', async () => {
+    prismaMock.branch.findUnique.mockResolvedValue({
+      id: 'branch-q7',
+      name: 'Cobi Bread Tower',
+      nameEn: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+    });
+    prismaMock.inventoryBatch.groupBy.mockResolvedValue([
+      {
+        productId: 'prod-1',
+        _sum: { quantity: 10 },
+        _count: { _all: 1 },
+        _min: { expiresAt: new Date('2026-12-05T00:00:00.000Z') },
+      },
+    ]);
+
+    const res = (await service.getAvailability({
+      branchId: 'branch-q7',
+      productIds: 'prod-1, prod-in-transit-only',
+      lang: 'vi',
+    })) as any;
+
+    expect(prismaMock.inventoryBatch.groupBy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          productId: { in: ['prod-1', 'prod-in-transit-only'] },
+          status: BatchStatus.AVAILABLE,
+        }),
+      }),
+    );
+    expect(res.availabilityMap).toEqual({
+      'prod-1': 10,
+      'prod-in-transit-only': 0,
+    });
+    expect(res.items[1]).toEqual({
+      productId: 'prod-in-transit-only',
+      availableQty: 0,
+      isOutOfStock: true,
+      batchesCount: 0,
+      earliestExpiry: null,
+    });
+  });
+
+  it('getAvailability should throw BadRequestException when branchId is missing', async () => {
+    await expect(service.getAvailability({ lang: 'vi' })).rejects.toThrow(
+      BadRequestException,
+    );
   });
 });

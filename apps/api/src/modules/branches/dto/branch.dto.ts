@@ -2,11 +2,36 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsBoolean,
   IsNotEmpty,
+  IsNumber,
   IsOptional,
   IsString,
   ValidateIf,
 } from 'class-validator';
-import { Transform } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
+
+export class QueryBranchesDto {
+  @ApiPropertyOptional({ enum: ['vi', 'en'], default: 'vi' })
+  @IsString()
+  @IsOptional()
+  lang?: string;
+
+  @ApiPropertyOptional({ example: 'Hồ Chí Minh' })
+  @IsString()
+  @IsOptional()
+  region?: string;
+
+  @ApiPropertyOptional({ example: 10.7294 })
+  @Type(() => Number)
+  @IsNumber()
+  @IsOptional()
+  lat?: number;
+
+  @ApiPropertyOptional({ example: 106.7217 })
+  @Type(() => Number)
+  @IsNumber()
+  @IsOptional()
+  lng?: number;
+}
 
 export class CreateBranchDto {
   @ApiProperty({ example: 'Cobi Bread Thảo Điền' })
@@ -41,6 +66,23 @@ export class CreateBranchDto {
   @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
   cityEn?: string | null;
+
+  @ApiPropertyOptional({ example: 'Hồ Chí Minh', default: 'Hồ Chí Minh' })
+  @IsString()
+  @IsOptional()
+  region?: string;
+
+  @ApiPropertyOptional({ example: 10.7294, nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @Type(() => Number)
+  @IsNumber()
+  latitude?: number | null;
+
+  @ApiPropertyOptional({ example: 106.7217, nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @Type(() => Number)
+  @IsNumber()
+  longitude?: number | null;
 
   @ApiProperty({ example: '07:00 - 22:00' })
   @IsString()
@@ -98,6 +140,23 @@ export class UpdateBranchDto {
   @ValidateIf((_, value) => value !== null && value !== undefined)
   @IsString()
   cityEn?: string | null;
+
+  @ApiPropertyOptional({ example: 'Hồ Chí Minh' })
+  @IsString()
+  @IsOptional()
+  region?: string;
+
+  @ApiPropertyOptional({ example: 10.7294, nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @Type(() => Number)
+  @IsNumber()
+  latitude?: number | null;
+
+  @ApiPropertyOptional({ example: 106.7217, nullable: true })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @Type(() => Number)
+  @IsNumber()
+  longitude?: number | null;
 
   @ApiPropertyOptional()
   @IsString()

@@ -1,17 +1,17 @@
 {
-  "name": "Cobi Bread - 01 Order Created Notification",
+  "name": "Cobi Bread - 01 Order Created (Telegram + Gmail)",
   "nodes": [
     {
       "parameters": {
-        "content": "## 01. Order Created Workflow\nNhận webhook POST `/webhook/order-created` từ NestJS API (`OrdersService.createOrder`).\n\n### Setup nhanh:\n1. Thiết lập Header Auth hoặc kiểm tra `x-n8n-api-key` khớp `N8N_API_KEY` trong `.env`.\n2. Cập nhật `TELEGRAM_OPS_CHAT_ID` / Bot credential hoặc đổi node thông báo sang Zalo OA / Email.\n3. Kích hoạt **Active**.",
-        "height": 220,
-        "width": 360
+        "content": "## 01. Order Created Workflow (2 nhánh song song)\nNhận webhook POST `/webhook/order-created` từ NestJS (`OrdersService.createOrder`).\n\n### 2 nhánh xử lý song song:\n1. **Telegram (Quản lý chi nhánh):** Thông báo qua `@cobi_breadbot` kèm tên chi nhánh, vùng, chi tiết bánh và tồn kho còn lại tại chi nhánh sau đơn (`remainingBranchStock`).\n2. **Gmail (Khách hàng):** Gửi email xác nhận đơn hàng tới `customerEmail` kèm mã đơn, ngày giờ VN, chi nhánh, bảng sản phẩm, tạm tính, giảm giá, tổng thanh toán & phương thức thanh toán (`COD` / `BANK_TRANSFER`).",
+        "height": 240,
+        "width": 440
       },
       "id": "note-overview",
       "name": "Workflow Notes",
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
-      "position": [160, 100]
+      "position": [140, 80]
     },
     {
       "parameters": {
@@ -24,18 +24,35 @@
       "name": "Webhook Order Created",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [220, 380],
+      "position": [200, 420],
       "webhookId": "cobi-bread-order-created"
     },
     {
       "parameters": {
-        "jsCode": "const payload = $input.first().json.body ?? $input.first().json;\nconst items = Array.isArray(payload.items) ? payload.items : [];\nconst itemLines = items.map((it) => {\n  const name = it.product?.name ?? it.productId;\n  const storage = it.product?.storageType === 'FRESH' ? 'FRESH' : 'FROZEN';\n  return `- ${name} [${storage}] x${it.quantity} (${Number(it.unitPrice || 0).toLocaleString('vi-VN')}đ)`;\n});\n\nconst tags = [];\nif (payload.hasFreshItems) tags.push('🔥 BÁNH TƯƠI (Cần xử lý ngay)');\nif (payload.hasFrozenItems) tags.push('❄️ ĐÔNG LẠNH (Đóng thùng giữ nhiệt)');\n\nreturn [{\n  json: {\n    ...payload,\n    routingTags: tags.join(' | '),\n    formattedMessage: [\n      `🥐 ĐƠN HÀNG MỚI: ${payload.orderCode}`,\n      `Trạng thái: ${payload.status} | Thanh toán: ${payload.paymentMethod}`,\n      `Giao hàng: ${payload.deliveryType}`,\n      `Chi nhánh: ${payload.branch?.name ?? 'Chưa điều phối'}`,\n      `Tổng tiền: ${Number(payload.totalAmount || 0).toLocaleString('vi-VN')}đ`,\n      tags.length ? `Phân loại: ${tags.join(' | ')}` : '',\n      `Chi tiết:\\n${itemLines.join('\\n')}`\n    ].filter(Boolean).join('\\n')\n  }\n}];"
+        "jsCode": "const payload = $input.first().json.body ?? $input.first().json;\nconst items = Array.isArray(payload.items) ? payload.items : [];\nconst fmtVnd = (n) => `${Number(n || 0).toLocaleString('vi-VN')}đ`;\n\nconst tags = [];\nif (payload.hasFreshItems) tags.push('🔥 BÁNH TƯƠI (Xử lý gấp)');\nif (payload.hasFrozenItems) tags.push('❄️ ĐÔNG LẠNH (Giữ nhiệt)');\n\nconst telegramItemLines = items.map((it) => {\n  const storage = it.storageType === 'FRESH' ? 'FRESH' : (it.storageType === 'FROZEN' ? 'FROZEN' : 'AMBIENT');\n  return `• ${it.name} [${storage}] x${it.quantity} = ${fmtVnd(it.lineTotal)} (Tồn CN còn: ${it.remainingBranchStock})`;\n});\n\nconst shippingText = typeof payload.shippingAddress === 'string'\n  ? payload.shippingAddress\n  : [payload.shippingAddress?.address, payload.shippingAddress?.ward, payload.shippingAddress?.district, payload.shippingAddress?.city].filter(Boolean).join(', ');\n\nconst telegramText = [\n  `🥐 <b>ĐƠN HÀNG MỚI: ${payload.orderCode}</b>`,\n  `🕒 Thời gian: ${payload.createdAtFormatted ?? payload.createdAt}`,\n  `🏪 Chi nhánh: <b>${payload.branch?.name ?? 'N/A'}</b> (${payload.branch?.region ?? ''})`,\n  `📍 ĐC Chi nhánh: ${payload.branch?.address ?? ''}`,\n  `👤 Khách hàng: ${payload.customerName || 'Khách lẻ'} | ${payload.customerPhone || 'N/A'}`,\n  `📧 Email: ${payload.customerEmail || 'N/A'}`,\n  `🚚 Giao đến: ${shippingText || 'Nhận tại cửa hàng'} (${payload.deliveryType})`,\n  `💳 Thanh toán: ${payload.paymentMethod} (${payload.paymentStatus})`,\n  tags.length ? `🏷️ Phân loại: ${tags.join(' | ')}` : '',\n  `📦 Chi tiết (${payload.totalItems ?? 0} bánh):`,\n  ...telegramItemLines,\n  `💰 Tạm tính: ${fmtVnd(payload.subtotal)} | Giảm giá: -${fmtVnd(payload.discountAmount)}`,\n  `✅ <b>Tổng thanh toán: ${fmtVnd(payload.totalAmount)}</b>`,\n  payload.note ? `📝 Ghi chú: ${payload.note}` : ''\n].filter(Boolean).join('\\n');\n\nconst emailRowsHtml = items.map((it) => `\n  <tr>\n    <td style=\"padding:8px;border-bottom:1px solid #eee;\">${it.name}</td>\n    <td style=\"padding:8px;border-bottom:1px solid #eee;text-align:center;\">${it.quantity}</td>\n    <td style=\"padding:8px;border-bottom:1px solid #eee;text-align:right;\">${fmtVnd(it.unitPrice)}</td>\n    <td style=\"padding:8px;border-bottom:1px solid #eee;text-align:right;\">${fmtVnd(it.lineTotal)}</td>\n  </tr>`).join('');\n\nconst emailHtml = `\n  <div style=\"font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#222;\">\n    <h2 style=\"color:#b45309;\">Cobi Bread — Xác nhận đơn hàng ${payload.orderCode}</h2>\n    <p>Xin chào <strong>${payload.customerName || 'Quý khách'}</strong>,</p>\n    <p>Cobi Bread đã tiếp nhận đơn hàng của bạn lúc <strong>${payload.createdAtFormatted ?? payload.createdAt}</strong>.</p>\n    <div style=\"background:#fffbeb;padding:12px 16px;border-radius:8px;margin:16px 0;\">\n      <div><strong>Chi nhánh xử lý:</strong> ${payload.branch?.name ?? ''} (${payload.branch?.region ?? ''})</div>\n      <div><strong>Địa chỉ chi nhánh:</strong> ${payload.branch?.address ?? ''}</div>\n      <div><strong>Hình thức nhận hàng:</strong> ${payload.deliveryType}</div>\n      <div><strong>Địa chỉ giao hàng:</strong> ${shippingText || 'Nhận tại cửa hàng'}</div>\n      <div><strong>Thanh toán:</strong> ${payload.paymentMethod} (${payload.paymentStatus})</div>\n    </div>\n    <table style=\"width:100%;border-collapse:collapse;margin-top:12px;\">\n      <thead>\n        <tr style=\"background:#f3f4f6;\">\n          <th style=\"padding:8px;text-align:left;\">Sản phẩm</th>\n          <th style=\"padding:8px;text-align:center;\">SL</th>\n          <th style=\"padding:8px;text-align:right;\">Đơn giá</th>\n          <th style=\"padding:8px;text-align:right;\">Thành tiền</th>\n        </tr>\n      </thead>\n      <tbody>${emailRowsHtml}</tbody>\n    </table>\n    <div style=\"margin-top:16px;text-align:right;\">\n      <div>Tổng số lượng bánh: <strong>${payload.totalItems ?? 0}</strong></div>\n      <div>Tạm tính: ${fmtVnd(payload.subtotal)}</div>\n      <div>Giảm giá: -${fmtVnd(payload.discountAmount)}</div>\n      <div style=\"font-size:18px;color:#b45309;margin-top:6px;\"><strong>Tổng cộng: ${fmtVnd(payload.totalAmount)}</strong></div>\n    </div>\n    ${payload.note ? `<p style=\"margin-top:12px;\"><strong>Ghi chú:</strong> ${payload.note}</p>` : ''}\n    <p style=\"margin-top:20px;color:#666;font-size:13px;\">Cảm ơn bạn đã chọn Cobi Bread!</p>\n  </div>\n`;\n\nreturn [{\n  json: {\n    ...payload,\n    telegramText,\n    emailSubject: `[Cobi Bread] Xác nhận đơn hàng ${payload.orderCode}`,\n    emailHtml\n  }\n}];"
       },
       "id": "code-format-order",
-      "name": "Format Order Alert",
+      "name": "Format Order Notifications",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [460, 380]
+      "position": [460, 420]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_OPS_CHAT_ID }}",
+        "text": "={{ $json.telegramText }}",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "telegram-branch-alert",
+      "name": "Send Telegram Branch Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [760, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
@@ -47,12 +64,12 @@
           },
           "conditions": [
             {
-              "id": "cond-fresh",
-              "leftValue": "={{ $json.hasFreshItems }}",
-              "rightValue": true,
+              "id": "cond-has-email",
+              "leftValue": "={{ $json.customerEmail }}",
+              "rightValue": "",
               "operator": {
-                "type": "boolean",
-                "operation": "true",
+                "type": "string",
+                "operation": "notEmpty",
                 "singleValue": true
               }
             }
@@ -61,48 +78,24 @@
         },
         "options": {}
       },
-      "id": "if-fresh-items",
-      "name": "Has Fresh Bakery Items?",
+      "id": "if-customer-email",
+      "name": "Has Customer Email?",
       "type": "n8n-nodes-base.if",
       "typeVersion": 2,
-      "position": [700, 380]
+      "position": [760, 520]
     },
     {
       "parameters": {
-        "method": "POST",
-        "url": "={{ $env.OPS_ALERT_WEBHOOK_URL }}",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ { channel: 'kitchen-urgent', orderCode: $json.orderCode, hasFreshItems: true, hasFrozenItems: $json.hasFrozenItems, message: $json.formattedMessage } }}",
-        "options": {
-          "timeout": 5000
-        }
+        "sendTo": "={{ $json.customerEmail }}",
+        "subject": "={{ $json.emailSubject }}",
+        "message": "={{ $json.emailHtml }}",
+        "options": {}
       },
-      "id": "http-notify-kitchen-urgent",
-      "name": "Notify Kitchen Urgent",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [960, 280],
-      "retryOnFail": true,
-      "maxTries": 3,
-      "onError": "continueRegularOutput"
-    },
-    {
-      "parameters": {
-        "method": "POST",
-        "url": "={{ $env.OPS_ALERT_WEBHOOK_URL }}",
-        "sendBody": true,
-        "specifyBody": "json",
-        "jsonBody": "={{ { channel: 'cold-chain-warehouse', orderCode: $json.orderCode, hasFreshItems: false, hasFrozenItems: $json.hasFrozenItems, message: $json.formattedMessage } }}",
-        "options": {
-          "timeout": 5000
-        }
-      },
-      "id": "http-notify-cold-warehouse",
-      "name": "Notify Cold Chain Warehouse",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [960, 480],
+      "id": "gmail-customer-confirmation",
+      "name": "Send Gmail Order Confirmation",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1040, 520],
       "retryOnFail": true,
       "maxTries": 3,
       "onError": "continueRegularOutput"
@@ -113,40 +106,39 @@
       "main": [
         [
           {
-            "node": "Format Order Alert",
+            "node": "Format Order Notifications",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Format Order Alert": {
+    "Format Order Notifications": {
       "main": [
         [
           {
-            "node": "Has Fresh Bakery Items?",
+            "node": "Send Telegram Branch Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Has Customer Email?",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "Has Fresh Bakery Items?": {
+    "Has Customer Email?": {
       "main": [
         [
           {
-            "node": "Notify Kitchen Urgent",
+            "node": "Send Gmail Order Confirmation",
             "type": "main",
             "index": 0
           }
         ],
-        [
-          {
-            "node": "Notify Cold Chain Warehouse",
-            "type": "main",
-            "index": 0
-          }
-        ]
+        []
       ]
     }
   },

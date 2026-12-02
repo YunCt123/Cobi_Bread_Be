@@ -39,7 +39,7 @@ export class OrdersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Đặt hàng B2C (không bắt buộc branchId, không chặn kho tại Storefront; hỗ trợ Guest & Customer)',
+      'Đặt hàng B2C theo chi nhánh (bắt buộc branchId, trừ tồn kho AVAILABLE theo FEFO trong transaction; chỉ chấp nhận COD / BANK_TRANSFER)',
   })
   async createOrder(@Body() dto: CreateOrderDto, @Req() req: Request) {
     let userId: string | null = null;
@@ -75,7 +75,7 @@ export class OrdersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER xem đơn chi nhánh mình + đơn chưa gán chi nhánh)',
+      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER chỉ xem đơn thuộc đúng chi nhánh mình, kèm currentBranchRemainingQty)',
   })
   async findAll(
     @Query() query: QueryOrdersDto,

@@ -4,6 +4,7 @@ import { BranchesService } from './branches.service.js';
 
 describe('BranchesService', () => {
   let service: BranchesService;
+  let realtimeMock: { emitBranchUpdated: ReturnType<typeof vi.fn> };
   let prismaMock: {
     branch: {
       findMany: ReturnType<typeof vi.fn>;
@@ -22,11 +23,26 @@ describe('BranchesService', () => {
     addressEn: '69 Hoang Van Thai Street',
     city: 'TP. Hồ Chí Minh',
     cityEn: 'Ho Chi Minh City',
+    region: 'Hồ Chí Minh',
+    latitude: 10.7294,
+    longitude: 106.7217,
     openHours: '07:00 - 22:00',
     phone: '028 5411 7799',
     mapEmbedUrl: null,
     isActive: true,
     createdAt: new Date(),
+  };
+
+  const hanoiBranch = {
+    ...sampleBranch,
+    id: 'branch-2',
+    name: 'Go! Thăng Long',
+    nameEn: 'Go! Thang Long',
+    city: 'Hà Nội',
+    cityEn: 'Hanoi',
+    region: 'Hà Nội',
+    latitude: 21.0074,
+    longitude: 105.7929,
   };
 
   beforeEach(() => {
@@ -39,7 +55,10 @@ describe('BranchesService', () => {
         delete: vi.fn(),
       },
     };
-    service = new BranchesService(prismaMock as any);
+    realtimeMock = {
+      emitBranchUpdated: vi.fn(),
+    };
+    service = new BranchesService(prismaMock as any, realtimeMock as any);
   });
 
   it('findAll should format bilingual display fields for en and vi', async () => {
@@ -51,6 +70,48 @@ describe('BranchesService', () => {
 
     const viResult = await service.findAll('vi');
     expect(viResult[0].displayAddress).toBe('69 Hoàng Văn Thái');
+  });
+
+  it('findAll should filter by region and sort nearest branch first when lat/lng provided', async () => {
+    prismaMock.branch.findMany.mockResolvedValue([hanoiBranch, sampleBranch]);
+
+    const result = await service.findAll({
+      lang: 'vi',
+      region: 'Hồ Chí Minh',
+      lat: 10.73,
+      lng: 106.72,
+    });
+
+    expect(prismaMock.branch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          region: { equals: 'Hồ Chí Minh', mode: 'insensitive' },
+        },
+      }),
+    );
+    expect(result[0].id).toBe('branch-1');
+    expect(typeof result[0].distanceKm).toBe('number');
+    expect(result[0].distanceKm).toBeLessThan(result[1].distanceKm);
+  });
+
+  it('getRegions should group active branches by region', async () => {
+    prismaMock.branch.findMany.mockResolvedValue([hanoiBranch, sampleBranch]);
+
+    const regions = await service.getRegions('vi');
+
+    expect(regions).toHaveLength(2);
+    expect(regions[0]).toEqual(
+      expect.objectContaining({
+        region: 'Hà Nội',
+        count: 1,
+      }),
+    );
+    expect(regions[1]).toEqual(
+      expect.objectContaining({
+        region: 'Hồ Chí Minh',
+        count: 1,
+      }),
+    );
   });
 
   it('findOne should throw NotFoundException when branch does not exist', async () => {

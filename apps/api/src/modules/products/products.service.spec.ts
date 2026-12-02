@@ -1,5 +1,5 @@
 import { ConflictException, NotFoundException } from '@nestjs/common';
-import { StorageType } from '@prisma/client';
+import { BatchStatus, StorageType } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +8,7 @@ import { ProductsService } from './products.service.js';
 
 describe('ProductsService', () => {
   let service: ProductsService;
+  let realtimeMock: { emitProductUpdated: ReturnType<typeof vi.fn> };
   let prismaMock: {
     product: {
       count: ReturnType<typeof vi.fn>;
@@ -19,6 +20,12 @@ describe('ProductsService', () => {
     };
     category: {
       findUnique: ReturnType<typeof vi.fn>;
+    };
+    branch: {
+      findMany: ReturnType<typeof vi.fn>;
+    };
+    inventoryBatch: {
+      findMany: ReturnType<typeof vi.fn>;
     };
   };
 
@@ -63,8 +70,17 @@ describe('ProductsService', () => {
       category: {
         findUnique: vi.fn(),
       },
+      branch: {
+        findMany: vi.fn(),
+      },
+      inventoryBatch: {
+        findMany: vi.fn(),
+      },
     };
-    service = new ProductsService(prismaMock as any);
+    realtimeMock = {
+      emitProductUpdated: vi.fn(),
+    };
+    service = new ProductsService(prismaMock as any, realtimeMock as any);
   });
 
   it('findAll (public storefront) should hide quantity completely and format bilingual fields', async () => {
@@ -236,5 +252,85 @@ describe('ProductsService', () => {
     expect(dto.shelfLifeFrozenDays).toBeNull();
     expect(dto.price).toBe(30000);
     expect(dto.quantity).toBe(25);
+  });
+
+  it('getBranchAvailability should query strictly AVAILABLE batches and return isOutOfStock=true when branch has 0 AVAILABLE', async () => {
+    prismaMock.product.findUnique.mockResolvedValue(sampleProduct);
+    prismaMock.branch.findMany.mockResolvedValue([
+      {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        nameEn: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        city: 'TP. Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái',
+        latitude: 10.7294,
+        longitude: 106.7217,
+      },
+      {
+        id: 'branch-hn',
+        name: 'Go! Thăng Long',
+        nameEn: 'Go! Thang Long',
+        region: 'Hà Nội',
+        city: 'Hà Nội',
+        address: '222 Trần Duy Hưng',
+        latitude: 21.0074,
+        longitude: 105.7929,
+      },
+    ]);
+    // Chỉ branch-q7 có lô AVAILABLE; branch-hn chỉ có lô IN_TRANSIT nên query AVAILABLE không trả về
+    prismaMock.inventoryBatch.findMany.mockResolvedValue([
+      { branchId: 'branch-q7', quantity: 12 },
+    ]);
+
+    const res = await service.getBranchAvailability('prod-1');
+
+    expect(prismaMock.inventoryBatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          productId: 'prod-1',
+          status: BatchStatus.AVAILABLE,
+        }),
+      }),
+    );
+    expect(res.branches).toEqual([
+      expect.objectContaining({
+        branchId: 'branch-q7',
+        region: 'Hồ Chí Minh',
+        availableQty: 12,
+        isOutOfStock: false,
+      }),
+      expect.objectContaining({
+        branchId: 'branch-hn',
+        region: 'Hà Nội',
+        availableQty: 0,
+        isOutOfStock: true,
+      }),
+    ]);
+  });
+
+  it('getBatchBranchAvailability should aggregate stock per branch for multiple cart products', async () => {
+    prismaMock.branch.findMany.mockResolvedValue([
+      {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        nameEn: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        city: 'TP. Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái',
+        latitude: 10.7294,
+        longitude: 106.7217,
+      },
+    ]);
+    prismaMock.inventoryBatch.findMany.mockResolvedValue([
+      { branchId: 'branch-q7', productId: 'prod-1', quantity: 5 },
+      { branchId: 'branch-q7', productId: 'prod-2', quantity: 3 },
+    ]);
+
+    const res = await service.getBatchBranchAvailability(['prod-1', 'prod-2']);
+
+    expect(res.branches[0].allInStock).toBe(true);
+    expect(res.byProduct['prod-1'][0].availableQty).toBe(5);
+    expect(res.byProduct['prod-2'][0].availableQty).toBe(3);
   });
 });

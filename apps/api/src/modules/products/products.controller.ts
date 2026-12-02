@@ -25,6 +25,7 @@ import { ProductsService } from './products.service.js';
 import { QueryProductDto } from './dto/query-product.dto.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
+import { BatchBranchAvailabilityDto } from './dto/branch-availability.dto.js';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../../common/guards/roles.guard.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
@@ -81,6 +82,25 @@ export class ProductsController {
   async findAll(@Query() query: QueryProductDto, @Req() req: Request) {
     const includeQuantity = await this.isPrivilegedRequest(req);
     return this.productsService.findAll(query, { includeQuantity });
+  }
+
+  @Post('branch-availability')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Kiểm tra tồn kho khả dụng (AVAILABLE, chưa hết hạn) theo chi nhánh cho nhiều sản phẩm trong giỏ hàng (Public)',
+  })
+  async getBatchBranchAvailability(@Body() dto: BatchBranchAvailabilityDto) {
+    return this.productsService.getBatchBranchAvailability(dto.productIds);
+  }
+
+  @Get(':id/branch-availability')
+  @ApiOperation({
+    summary:
+      'Kiểm tra tồn kho khả dụng (AVAILABLE, chưa hết hạn) của sản phẩm trên từng chi nhánh (Public)',
+  })
+  async getBranchAvailability(@Param('id') id: string) {
+    return this.productsService.getBranchAvailability(id);
   }
 
   @Get(':slug')

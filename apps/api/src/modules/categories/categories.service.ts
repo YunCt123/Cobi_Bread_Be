@@ -4,6 +4,7 @@ import {
   ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { RealtimeService } from '../realtime/realtime.service.js';
 import { CreateCategoryDto, UpdateCategoryDto } from './dto/category.dto.js';
 
 function slugify(text: string): string {
@@ -41,7 +42,10 @@ function formatCategory(cat: any, lang: string = 'vi') {
 
 @Injectable()
 export class CategoriesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly realtimeService: RealtimeService,
+  ) {}
 
   async findAll(lang: string = 'vi') {
     const items = await this.prisma.category.findMany({
@@ -88,7 +92,7 @@ export class CategoriesService {
       throw new ConflictException(`Slug danh mục '${slug}' đã tồn tại`);
     }
 
-    return this.prisma.category.create({
+    const created = await this.prisma.category.create({
       data: {
         name: dto.name.trim(),
         nameEn: dto.nameEn?.trim() || null,
@@ -96,6 +100,13 @@ export class CategoriesService {
         displayOrder: dto.displayOrder ?? 0,
       },
     });
+
+    this.realtimeService.emitCategoryUpdated({
+      categoryId: created.id,
+      action: 'created',
+    });
+
+    return created;
   }
 
   async update(id: string, dto: UpdateCategoryDto) {
@@ -118,7 +129,7 @@ export class CategoriesService {
       }
     }
 
-    return this.prisma.category.update({
+    const updated = await this.prisma.category.update({
       where: { id },
       data: {
         ...(dto.name && { name: dto.name.trim() }),
@@ -129,6 +140,13 @@ export class CategoriesService {
         }),
       },
     });
+
+    this.realtimeService.emitCategoryUpdated({
+      categoryId: updated.id,
+      action: 'updated',
+    });
+
+    return updated;
   }
 
   async remove(id: string) {
@@ -151,8 +169,15 @@ export class CategoriesService {
       );
     }
 
-    return this.prisma.category.delete({
+    const deleted = await this.prisma.category.delete({
       where: { id },
     });
+
+    this.realtimeService.emitCategoryUpdated({
+      categoryId: deleted.id,
+      action: 'deleted',
+    });
+
+    return deleted;
   }
 }

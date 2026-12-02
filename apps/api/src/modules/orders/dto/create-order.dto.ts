@@ -2,13 +2,13 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   ArrayMinSize,
   IsArray,
+  IsEmail,
   IsEnum,
   IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   Min,
-  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
@@ -28,18 +28,13 @@ export class OrderItemInputDto {
 }
 
 export class CreateOrderDto {
-  @ApiPropertyOptional({
+  @ApiProperty({
     example: '7def3842-0cc6-4acf-8f23-dbafc5626786',
-    nullable: true,
-    description:
-      'ID chi nhánh (không bắt buộc — nếu bỏ trống, Admin/Manager sẽ điều phối sau)',
+    description: 'ID chi nhánh khách hàng chọn đặt bánh (bắt buộc)',
   })
-  @ValidateIf(
-    (_, value) => value !== null && value !== undefined && value !== '',
-  )
   @IsString()
-  @IsOptional()
-  branchId?: string | null;
+  @IsNotEmpty({ message: 'branchId không được để trống' })
+  branchId!: string;
 
   @ApiProperty({ type: [OrderItemInputDto] })
   @IsArray()
@@ -50,7 +45,7 @@ export class CreateOrderDto {
 
   @ApiProperty({ enum: PaymentMethod, example: PaymentMethod.COD })
   @IsEnum(PaymentMethod, {
-    message: 'paymentMethod phải là COD, VNPAY, MOMO hoặc BANK_TRANSFER',
+    message: 'paymentMethod chỉ chấp nhận COD hoặc BANK_TRANSFER',
   })
   paymentMethod!: PaymentMethod;
 
@@ -59,6 +54,25 @@ export class CreateOrderDto {
     message: 'deliveryType phải là EXPRESS_NOW, SCHEDULED hoặc PICKUP',
   })
   deliveryType!: DeliveryType;
+
+  @ApiProperty({
+    example: 'customer@example.com',
+    description: 'Email khách hàng để gửi xác nhận đơn hàng qua n8n',
+  })
+  @IsEmail({}, { message: 'customerEmail phải là địa chỉ email hợp lệ' })
+  customerEmail!: string;
+
+  @ApiPropertyOptional({
+    example: 0,
+    default: 0,
+    minimum: 0,
+    description: 'Số tiền giảm giá (VNĐ), mặc định 0',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0, { message: 'discountAmount phải lớn hơn hoặc bằng 0' })
+  discountAmount?: number;
 
   @ApiProperty({
     example: {

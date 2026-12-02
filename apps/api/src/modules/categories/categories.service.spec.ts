@@ -4,6 +4,7 @@ import { CategoriesService } from './categories.service.js';
 
 describe('CategoriesService', () => {
   let service: CategoriesService;
+  let realtimeMock: { emitCategoryUpdated: ReturnType<typeof vi.fn> };
   let prismaMock: {
     category: {
       findMany: ReturnType<typeof vi.fn>;
@@ -32,7 +33,10 @@ describe('CategoriesService', () => {
         delete: vi.fn(),
       },
     };
-    service = new CategoriesService(prismaMock as any);
+    realtimeMock = {
+      emitCategoryUpdated: vi.fn(),
+    };
+    service = new CategoriesService(prismaMock as any, realtimeMock as any);
   });
 
   it('findAll should return flat categories with localized displayName', async () => {

@@ -22,6 +22,10 @@ describe('B2bRfqService & DTO Contract', () => {
     };
   };
   let n8nMock: { emit: ReturnType<typeof vi.fn> };
+  let realtimeMock: {
+    emitB2bCreated: ReturnType<typeof vi.fn>;
+    emitB2bUpdated: ReturnType<typeof vi.fn>;
+  };
 
   const sampleRfq = {
     id: 'rfq-1',
@@ -55,7 +59,15 @@ describe('B2bRfqService & DTO Contract', () => {
     n8nMock = {
       emit: vi.fn().mockResolvedValue(undefined),
     };
-    service = new B2bRfqService(prismaMock as any, n8nMock as any);
+    realtimeMock = {
+      emitB2bCreated: vi.fn(),
+      emitB2bUpdated: vi.fn(),
+    };
+    service = new B2bRfqService(
+      prismaMock as any,
+      n8nMock as any,
+      realtimeMock as any,
+    );
   });
 
   it('ValidationPipe({ whitelist: true }) should preserve all CreateB2bRfqDto and UpdateB2bRfqStatusDto fields', async () => {
@@ -135,6 +147,11 @@ describe('B2bRfqService & DTO Contract', () => {
         productInterests: ['Bánh Mì Đông Lạnh B2B', 'Bánh Mì Que'],
       }),
     );
+    expect(realtimeMock.emitB2bCreated).toHaveBeenCalledWith({
+      rfqId: created.id,
+      rfqCode: created.rfqCode,
+      userId: 'user-b2b-1',
+    });
   });
 
   it('create should support Guest submission (userId: null) and default productInterests to []', async () => {

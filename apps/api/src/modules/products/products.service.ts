@@ -3,8 +3,9 @@ import {
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { BatchStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { RealtimeService } from '../realtime/realtime.service.js';
 import { QueryProductDto } from './dto/query-product.dto.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
@@ -55,7 +56,10 @@ function formatProduct(
 
 @Injectable()
 export class ProductsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly realtimeService: RealtimeService,
+  ) {}
 
   async findAll(
     query: QueryProductDto,
@@ -196,7 +200,7 @@ export class ProductsService {
       throw new ConflictException(`Slug '${slug}' đã tồn tại trong hệ thống`);
     }
 
-    return this.prisma.product.create({
+    const created = await this.prisma.product.create({
       data: {
         sku,
         name: dto.name.trim(),
@@ -222,6 +226,13 @@ export class ProductsService {
         category: true,
       },
     });
+
+    this.realtimeService.emitProductUpdated({
+      productId: created.id,
+      action: 'created',
+    });
+
+    return created;
   }
 
   async update(id: string, dto: UpdateProductDto) {
@@ -266,7 +277,7 @@ export class ProductsService {
       }
     }
 
-    return this.prisma.product.update({
+    const updated = await this.prisma.product.update({
       where: { id },
       data: {
         ...(dto.sku && { sku: dto.sku.trim() }),
@@ -307,6 +318,13 @@ export class ProductsService {
         category: true,
       },
     });
+
+    this.realtimeService.emitProductUpdated({
+      productId: updated.id,
+      action: 'updated',
+    });
+
+    return updated;
   }
 
   async remove(id: string) {
@@ -334,8 +352,159 @@ export class ProductsService {
       );
     }
 
-    return this.prisma.product.delete({
+    const deleted = await this.prisma.product.delete({
       where: { id },
     });
+
+    this.realtimeService.emitProductUpdated({
+      productId: deleted.id,
+      action: 'deleted',
+    });
+
+    return deleted;
+  }
+
+  async getBranchAvailability(productId: string) {
+    const product = await this.prisma.product.findUnique({
+      where: { id: productId },
+      select: {
+        id: true,
+        name: true,
+        nameEn: true,
+        sku: true,
+      },
+    });
+    if (!product) {
+      throw new NotFoundException(`Không tìm thấy sản phẩm với ID: ${productId}`);
+    }
+
+    const now = new Date();
+    const [branches, batches] = await Promise.all([
+      this.prisma.branch.findMany({
+        where: { isActive: true },
+        orderBy: [{ region: 'asc' }, { name: 'asc' }],
+      }),
+      this.prisma.inventoryBatch.findMany({
+        where: {
+          productId,
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: now },
+        },
+        select: {
+          branchId: true,
+          quantity: true,
+        },
+      }),
+    ]);
+
+    const stockByBranch = new Map<string, number>();
+    for (const batch of batches) {
+      stockByBranch.set(
+        batch.branchId,
+        (stockByBranch.get(batch.branchId) ?? 0) + batch.quantity,
+      );
+    }
+
+    return {
+      productId: product.id,
+      productName: product.name,
+      productNameEn: product.nameEn,
+      sku: product.sku,
+      branches: branches.map((b) => {
+        const availableQty = stockByBranch.get(b.id) ?? 0;
+        return {
+          branchId: b.id,
+          branchName: b.name,
+          branchNameEn: b.nameEn,
+          region: b.region,
+          city: b.city,
+          address: b.address,
+          latitude: b.latitude,
+          longitude: b.longitude,
+          availableQty,
+          isOutOfStock: availableQty <= 0,
+        };
+      }),
+    };
+  }
+
+  async getBatchBranchAvailability(productIds: string[]) {
+    const uniqueIds = Array.from(
+      new Set(productIds.map((id) => id.trim()).filter(Boolean)),
+    );
+    const now = new Date();
+
+    const [branches, batches] = await Promise.all([
+      this.prisma.branch.findMany({
+        where: { isActive: true },
+        orderBy: [{ region: 'asc' }, { name: 'asc' }],
+      }),
+      uniqueIds.length > 0
+        ? this.prisma.inventoryBatch.findMany({
+            where: {
+              productId: { in: uniqueIds },
+              status: BatchStatus.AVAILABLE,
+              quantity: { gt: 0 },
+              expiresAt: { gt: now },
+            },
+            select: {
+              branchId: true,
+              productId: true,
+              quantity: true,
+            },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const stockMap = new Map<string, number>();
+    for (const batch of batches) {
+      const key = `${batch.branchId}:${batch.productId}`;
+      stockMap.set(key, (stockMap.get(key) ?? 0) + batch.quantity);
+    }
+
+    return {
+      productIds: uniqueIds,
+      branches: branches.map((b) => {
+        const products = uniqueIds.map((pid) => {
+          const availableQty = stockMap.get(`${b.id}:${pid}`) ?? 0;
+          return {
+            productId: pid,
+            availableQty,
+            isOutOfStock: availableQty <= 0,
+          };
+        });
+        return {
+          branchId: b.id,
+          branchName: b.name,
+          branchNameEn: b.nameEn,
+          region: b.region,
+          city: b.city,
+          address: b.address,
+          latitude: b.latitude,
+          longitude: b.longitude,
+          allInStock: products.every((p) => !p.isOutOfStock),
+          products,
+        };
+      }),
+      byProduct: Object.fromEntries(
+        uniqueIds.map((pid) => [
+          pid,
+          branches.map((b) => {
+            const availableQty = stockMap.get(`${b.id}:${pid}`) ?? 0;
+            return {
+              branchId: b.id,
+              branchName: b.name,
+              region: b.region,
+              address: b.address,
+              latitude: b.latitude,
+              longitude: b.longitude,
+              availableQty,
+              isOutOfStock: availableQty <= 0,
+            };
+          }),
+        ]),
+      ),
+    };
   }
 }

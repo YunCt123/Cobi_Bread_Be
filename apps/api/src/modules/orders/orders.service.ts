@@ -5,6 +5,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import {
+  BatchStatus,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -14,32 +15,120 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
+import { RealtimeService } from '../realtime/realtime.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
+
+function formatVietnamDateTime(date: Date): string {
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(date);
+}
 
 @Injectable()
 export class OrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly n8nService: N8nService,
+    private readonly realtimeService: RealtimeService,
   ) {}
 
-  async createOrder(dto: CreateOrderDto, userId?: string | null) {
-    const createdOrder = await this.prisma.$transaction(async (tx) => {
-      const normalizedBranchId = dto.branchId?.trim() || null;
+  private async attachCurrentBranchRemainingQty<
+    T extends {
+      branchId: string | null;
+      items?: Array<{ productId: string; [key: string]: any }>;
+    },
+  >(orders: T[]): Promise<T[]> {
+    const branchIds = Array.from(
+      new Set(
+        orders
+          .map((o) => o.branchId)
+          .filter((id): id is string => Boolean(id)),
+      ),
+    );
+    const productIds = Array.from(
+      new Set(
+        orders.flatMap((o) => (o.items ?? []).map((it) => it.productId)),
+      ),
+    );
 
-      // 1. Nếu client có chọn chi nhánh trước thì kiểm tra chi nhánh tồn tại
-      if (normalizedBranchId) {
-        const branch = await tx.branch.findUnique({
-          where: { id: normalizedBranchId },
-        });
-        if (!branch) {
-          throw new NotFoundException(
-            `Chi nhánh với ID '${normalizedBranchId}' không tồn tại`,
-          );
-        }
+    const stockMap = new Map<string, number>();
+
+    if (branchIds.length > 0 && productIds.length > 0) {
+      const now = new Date();
+      const batches = await this.prisma.inventoryBatch.findMany({
+        where: {
+          branchId: { in: branchIds },
+          productId: { in: productIds },
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: now },
+        },
+        select: {
+          branchId: true,
+          productId: true,
+          quantity: true,
+        },
+      });
+
+      for (const batch of batches) {
+        const key = `${batch.branchId}:${batch.productId}`;
+        stockMap.set(key, (stockMap.get(key) ?? 0) + batch.quantity);
+      }
+    }
+
+    return orders.map((order) => ({
+      ...order,
+      ...(order.items && {
+        items: order.items.map((item) => ({
+          ...item,
+          currentBranchRemainingQty: order.branchId
+            ? (stockMap.get(`${order.branchId}:${item.productId}`) ?? 0)
+            : 0,
+        })),
+      }),
+    }));
+  }
+
+  async createOrder(dto: CreateOrderDto, userId?: string | null) {
+    const normalizedBranchId = dto.branchId?.trim();
+    if (!normalizedBranchId) {
+      throw new BadRequestException('branchId là bắt buộc khi đặt hàng');
+    }
+
+    const webhookItems: Array<{
+      productId: string;
+      name: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      storageType: StorageType;
+      remainingBranchStock: number;
+    }> = [];
+
+    let subtotal = 0;
+    let discountAmount = 0;
+
+    const createdOrder = await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+
+      // 1. Kiểm tra chi nhánh tồn tại và đang hoạt động
+      const branch = await tx.branch.findUnique({
+        where: { id: normalizedBranchId },
+      });
+      if (!branch || !branch.isActive) {
+        throw new NotFoundException(
+          `Chi nhánh với ID '${normalizedBranchId}' không tồn tại hoặc đang ngừng hoạt động`,
+        );
       }
 
       // 2. Gộp số lượng nếu client gửi trùng productId
@@ -51,12 +140,12 @@ export class OrdersService {
 
       const orderItemsToCreate: Array<{
         productId: string;
-        batchId: null;
+        batchId: string;
         quantity: number;
         unitPrice: number;
       }> = [];
 
-      // 3. Kiểm tra sản phẩm tồn tại & đang mở bán (KHÔNG trừ/chặn kho ở bước đặt hàng Storefront)
+      // 3. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
       for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
         const product = await tx.product.findUnique({
           where: { id: productId },
@@ -68,27 +157,89 @@ export class OrdersService {
           );
         }
 
-        orderItemsToCreate.push({
+        const availableBatches = await tx.inventoryBatch.findMany({
+          where: {
+            branchId: normalizedBranchId,
+            productId,
+            status: BatchStatus.AVAILABLE,
+            quantity: { gt: 0 },
+            expiresAt: { gt: now },
+          },
+          orderBy: { expiresAt: 'asc' },
+        });
+
+        const availableQty = availableBatches.reduce(
+          (sum, b) => sum + b.quantity,
+          0,
+        );
+
+        if (requestedQuantity > availableQty) {
+          throw new BadRequestException(
+            `Sản phẩm '${product.name}' tại chi nhánh '${branch.name}' không đủ tồn kho khả dụng (Yêu cầu: ${requestedQuantity}, Tối đa còn lại: ${availableQty})`,
+          );
+        }
+
+        let remainingToDeduct = requestedQuantity;
+        for (const batch of availableBatches) {
+          if (remainingToDeduct <= 0) break;
+          const deductAmount = Math.min(batch.quantity, remainingToDeduct);
+
+          await tx.inventoryBatch.update({
+            where: { id: batch.id },
+            data: { quantity: { decrement: deductAmount } },
+          });
+
+          orderItemsToCreate.push({
+            productId,
+            batchId: batch.id,
+            quantity: deductAmount,
+            unitPrice: product.price,
+          });
+
+          remainingToDeduct -= deductAmount;
+        }
+
+        if (product.quantity > 0) {
+          await tx.product.update({
+            where: { id: product.id },
+            data: {
+              quantity: Math.max(0, product.quantity - requestedQuantity),
+            },
+          });
+        }
+
+        webhookItems.push({
           productId,
-          batchId: null,
+          name: product.name,
           quantity: requestedQuantity,
           unitPrice: product.price,
+          lineTotal: requestedQuantity * product.price,
+          storageType: product.storageType,
+          remainingBranchStock: availableQty - requestedQuantity,
         });
       }
 
-      // 4. Tính tổng tiền thực tế từ giá sản phẩm trong CSDL
-      const totalAmount = orderItemsToCreate.reduce(
+      // 4. Tính subtotal, discountAmount và totalAmount
+      subtotal = orderItemsToCreate.reduce(
         (sum, it) => sum + it.quantity * it.unitPrice,
         0,
       );
+      discountAmount = Math.min(
+        Math.max(0, dto.discountAmount ?? 0),
+        subtotal,
+      );
+      const totalAmount = Math.max(0, subtotal - discountAmount);
 
       // 5. Tạo mã đơn hàng dạng CB-YYYYMMDD-XXXX
-      const now = new Date();
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
       const randomSuffix = Math.floor(1000 + Math.random() * 9000);
       const orderCode = `CB-${dateStr}-${randomSuffix}`;
 
-      // 6. Lưu đơn hàng với status PENDING (tồn kho sẽ được kiểm tra & trừ khi Admin/Manager xác nhận đơn)
+      // 6. PaymentStatus: khởi tạo UNPAID cho cả COD và BANK_TRANSFER.
+      // Hook tương lai: khi tích hợp webhook ngân hàng (VietQR / Sepay / Casso),
+      // endpoint payment webhook sẽ đối chiếu orderCode và chuyển paymentStatus -> PAID.
+      const paymentStatus = PaymentStatus.UNPAID;
+
       return tx.order.create({
         data: {
           orderCode,
@@ -96,8 +247,10 @@ export class OrdersService {
           branchId: normalizedBranchId,
           status: OrderStatus.PENDING,
           paymentMethod: dto.paymentMethod,
-          paymentStatus: PaymentStatus.UNPAID,
+          paymentStatus,
           deliveryType: dto.deliveryType,
+          customerEmail: dto.customerEmail.trim(),
+          discountAmount,
           totalAmount,
           shippingAddress: dto.shippingAddress,
           note: dto.note?.trim() ?? null,
@@ -132,6 +285,7 @@ export class OrdersService {
               id: true,
               name: true,
               nameEn: true,
+              region: true,
               address: true,
               city: true,
             },
@@ -140,37 +294,74 @@ export class OrdersService {
       });
     });
 
-    const items = createdOrder.items ?? [];
-    const hasFreshItems = items.some(
-      (item) => item.product?.storageType === StorageType.FRESH,
+    const hasFreshItems = webhookItems.some(
+      (item) => item.storageType === StorageType.FRESH,
     );
-    const hasFrozenItems = items.some(
-      (item) => item.product?.storageType === StorageType.FROZEN,
+    const hasFrozenItems = webhookItems.some(
+      (item) => item.storageType === StorageType.FROZEN,
     );
+    const totalItems = webhookItems.reduce((sum, it) => sum + it.quantity, 0);
+
+    const shipping = (createdOrder.shippingAddress ?? {}) as Record<
+      string,
+      unknown
+    >;
+    const customerName = String(
+      shipping.recipientName ?? shipping.fullName ?? shipping.name ?? '',
+    );
+    const customerPhone = String(shipping.phone ?? shipping.phoneNumber ?? '');
+    const createdAtDate =
+      createdOrder.createdAt instanceof Date
+        ? createdOrder.createdAt
+        : new Date(createdOrder.createdAt ?? Date.now());
 
     await this.n8nService.emit('order-created', {
       event: 'order-created',
       orderId: createdOrder.id,
       orderCode: createdOrder.orderCode,
+      createdAt: createdAtDate.toISOString(),
+      createdAtFormatted: formatVietnamDateTime(createdAtDate),
+      customerName,
+      customerEmail: createdOrder.customerEmail ?? dto.customerEmail.trim(),
+      customerPhone,
+      shippingAddress: createdOrder.shippingAddress,
+      branchId: createdOrder.branchId,
+      branch: createdOrder.branch
+        ? {
+            id: createdOrder.branch.id,
+            name: createdOrder.branch.name,
+            region: createdOrder.branch.region,
+            address: createdOrder.branch.address,
+          }
+        : null,
       status: createdOrder.status,
       paymentMethod: createdOrder.paymentMethod,
       paymentStatus: createdOrder.paymentStatus,
       deliveryType: createdOrder.deliveryType,
+      items: webhookItems,
+      totalItems,
+      subtotal,
+      discountAmount,
       totalAmount: createdOrder.totalAmount,
-      shippingAddress: createdOrder.shippingAddress,
-      branchId: createdOrder.branchId,
-      branch: createdOrder.branch ?? null,
       note: createdOrder.note ?? null,
       hasFreshItems,
       hasFrozenItems,
-      items: items.map((item) => ({
-        productId: item.productId,
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
-        product: item.product ?? null,
-      })),
-      createdAt: createdOrder.createdAt,
     });
+
+    this.realtimeService.emitOrderCreated({
+      orderId: createdOrder.id,
+      orderCode: createdOrder.orderCode,
+      branchId: createdOrder.branchId,
+      userId: createdOrder.userId ?? null,
+    });
+
+    if (createdOrder.branchId) {
+      this.realtimeService.emitInventoryUpdated({
+        branchId: createdOrder.branchId,
+        productIds: webhookItems.map((it) => it.productId),
+        action: 'order_created',
+      });
+    }
 
     return createdOrder;
   }
@@ -206,6 +397,7 @@ export class OrdersService {
             id: true,
             name: true,
             nameEn: true,
+            region: true,
             city: true,
           },
         },
@@ -224,12 +416,8 @@ export class OrdersService {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
       }
-      if (query.unassignedOnly) {
-        where.branchId = null;
-      } else {
-        // Cho phép Quản lý chi nhánh xem đơn của chi nhánh mình VÀ các đơn mới chưa gán chi nhánh (null)
-        where.OR = [{ branchId: userBranchId }, { branchId: null }];
-      }
+      // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý
+      where.branchId = userBranchId;
     } else if (query.unassignedOnly) {
       where.branchId = null;
     } else if (query.branchId) {
@@ -240,7 +428,7 @@ export class OrdersService {
       where.status = query.status;
     }
 
-    return this.prisma.order.findMany({
+    const orders = await this.prisma.order.findMany({
       where,
       orderBy: { createdAt: 'desc' },
       include: {
@@ -269,6 +457,7 @@ export class OrdersService {
             id: true,
             name: true,
             nameEn: true,
+            region: true,
             city: true,
           },
         },
@@ -281,6 +470,8 @@ export class OrdersService {
         },
       },
     });
+
+    return this.attachCurrentBranchRemainingQty(orders);
   }
 
   async findOne(
@@ -317,14 +508,17 @@ export class OrdersService {
       throw new ForbiddenException('Không có quyền xem đơn hàng này');
     }
 
-    if (
-      userRole === Role.BRANCH_MANAGER &&
-      order.branchId !== null &&
-      order.branchId !== userBranchId
-    ) {
-      throw new ForbiddenException(
-        'Chỉ có quyền xem đơn hàng thuộc chi nhánh mình hoặc đơn chưa gán chi nhánh',
-      );
+    if (userRole === Role.BRANCH_MANAGER) {
+      if (!userBranchId || order.branchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
+        );
+      }
+    }
+
+    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+      const [enriched] = await this.attachCurrentBranchRemainingQty([order]);
+      return enriched;
     }
 
     return order;
@@ -388,7 +582,7 @@ export class OrdersService {
       );
     }
 
-    return this.prisma.order.update({
+    const updated = await this.prisma.order.update({
       where: { id },
       data: {
         branchId: targetBranchId,
@@ -403,6 +597,17 @@ export class OrdersService {
         branch: true,
       },
     });
+
+    this.realtimeService.emitOrderUpdated({
+      orderId: updated.id,
+      orderCode: updated.orderCode,
+      status: updated.status,
+      branchId: updated.branchId,
+      userId: updated.userId ?? null,
+      action: 'branch_assigned',
+    });
+
+    return updated;
   }
 
   async updateStatus(
@@ -440,16 +645,14 @@ export class OrdersService {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
       }
-      if (order.branchId !== null && order.branchId !== userBranchId) {
+      if (order.branchId !== userBranchId) {
         throw new ForbiddenException(
           'Bạn chỉ có quyền quản lý đơn hàng thuộc chi nhánh của mình',
         );
       }
     }
 
-    const effectiveBranchId =
-      order.branchId ??
-      (userRole === Role.BRANCH_MANAGER ? userBranchId ?? null : null);
+    const effectiveBranchId = order.branchId;
 
     const isPendingBefore =
       order.status === OrderStatus.PENDING || order.status === OrderStatus.PAID;
@@ -459,17 +662,20 @@ export class OrdersService {
       dto.status !== OrderStatus.PAID &&
       dto.status !== OrderStatus.CANCELLED;
 
-    const isCancellingConfirmed =
+    const isCancelling =
       dto.status === OrderStatus.CANCELLED &&
-      !isPendingBefore &&
       order.status !== OrderStatus.CANCELLED;
 
     const updatedOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
 
-      // 1. Khi Admin/Manager xác nhận đơn từ PENDING -> kiểm tra & trừ tồn kho (InventoryBatch FEFO hoặc Product.quantity)
+      // 1. Với đơn cũ chưa trừ lô ở bước đặt hàng (batchId == null), trừ FEFO khi xác nhận đơn
       if (isConfirming) {
         for (const item of order.items) {
+          if (item.batchId !== null) {
+            continue;
+          }
+
           const product = await tx.product.findUnique({
             where: { id: item.productId },
           });
@@ -487,6 +693,7 @@ export class OrdersService {
               where: {
                 branchId: effectiveBranchId,
                 productId: item.productId,
+                status: BatchStatus.AVAILABLE,
                 quantity: { gt: 0 },
                 expiresAt: { gt: now },
               },
@@ -563,8 +770,8 @@ export class OrdersService {
         }
       }
 
-      // 2. Khi hủy đơn ĐÃ XÁC NHẬN -> hoàn lại tồn kho (cả batch nếu có và Product.quantity)
-      if (isCancellingConfirmed) {
+      // 2. Khi hủy đơn -> hoàn lại tồn kho cho các item đã trừ batch (hoặc đơn đã xác nhận trước đó)
+      if (isCancelling) {
         for (const item of order.items) {
           if (item.batchId) {
             await tx.inventoryBatch.update({
@@ -573,13 +780,20 @@ export class OrdersService {
                 quantity: { increment: item.quantity },
               },
             });
+            await tx.product.update({
+              where: { id: item.productId },
+              data: {
+                quantity: { increment: item.quantity },
+              },
+            });
+          } else if (!isPendingBefore) {
+            await tx.product.update({
+              where: { id: item.productId },
+              data: {
+                quantity: { increment: item.quantity },
+              },
+            });
           }
-          await tx.product.update({
-            where: { id: item.productId },
-            data: {
-              quantity: { increment: item.quantity },
-            },
-          });
         }
       }
 
@@ -602,10 +816,6 @@ export class OrdersService {
         data: {
           status: dto.status,
           paymentStatus,
-          ...(order.branchId === null &&
-            effectiveBranchId !== null && {
-              branchId: effectiveBranchId,
-            }),
         },
         include: {
           items: {
@@ -640,11 +850,47 @@ export class OrdersService {
       status: updatedOrder.status,
       paymentStatus: updatedOrder.paymentStatus,
       totalAmount: updatedOrder.totalAmount,
+      customerEmail: updatedOrder.customerEmail ?? null,
       shippingAddress: updatedOrder.shippingAddress,
       customer: updatedRecord.user ?? null,
       branch: updatedRecord.branch ?? null,
       updatedAt: updatedOrder.updatedAt,
     });
+
+    this.realtimeService.emitOrderUpdated({
+      orderId: updatedOrder.id,
+      orderCode: updatedOrder.orderCode,
+      status: updatedOrder.status,
+      branchId: updatedOrder.branchId,
+      userId: updatedOrder.userId ?? null,
+      action: 'status_updated',
+    });
+
+    const restoredStockOnCancel =
+      isCancelling &&
+      order.items.some((item) => item.batchId !== null || !isPendingBefore);
+    const deductedStockOnConfirm =
+      isConfirming && order.items.some((item) => item.batchId === null);
+
+    if (
+      updatedOrder.branchId &&
+      (restoredStockOnCancel || deductedStockOnConfirm)
+    ) {
+      this.realtimeService.emitInventoryUpdated({
+        branchId: updatedOrder.branchId,
+        productIds: Array.from(new Set(order.items.map((it) => it.productId))),
+        action: restoredStockOnCancel
+          ? 'order_cancelled_restored'
+          : 'order_confirmed_deducted',
+      });
+    }
+
+    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+      const [enriched] = await this.attachCurrentBranchRemainingQty([
+        updatedOrder,
+      ]);
+      return enriched;
+    }
 
     return updatedOrder;
   }
