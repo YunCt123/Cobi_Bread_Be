@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import {
   BatchStatus,
+  DeliveryType,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -117,6 +118,7 @@ export class OrdersService {
 
     let subtotal = 0;
     let discountAmount = 0;
+    let shippingFee = 0;
 
     const createdOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
@@ -228,7 +230,10 @@ export class OrdersService {
         Math.max(0, dto.discountAmount ?? 0),
         subtotal,
       );
-      const totalAmount = Math.max(0, subtotal - discountAmount);
+      // Phí giao hàng: đồng bộ với FE checkout — PICKUP miễn phí,
+      // EXPRESS_NOW/SCHEDULED tính 25.000đ và phải cộng vào totalAmount.
+      shippingFee = dto.deliveryType === DeliveryType.PICKUP ? 0 : 25000;
+      const totalAmount = Math.max(0, subtotal - discountAmount) + shippingFee;
 
       // 5. Tạo mã đơn hàng dạng CB-YYYYMMDD-XXXX
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
@@ -342,6 +347,7 @@ export class OrdersService {
       totalItems,
       subtotal,
       discountAmount,
+      shippingFee,
       totalAmount: createdOrder.totalAmount,
       note: createdOrder.note ?? null,
       hasFreshItems,
