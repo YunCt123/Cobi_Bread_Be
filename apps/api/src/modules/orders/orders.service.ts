@@ -292,7 +292,7 @@ export class OrdersService {
           },
         },
       });
-    });
+    }, { timeout: 20000, maxWait: 10000 });
 
     const hasFreshItems = webhookItems.some(
       (item) => item.storageType === StorageType.FRESH,
@@ -835,7 +835,7 @@ export class OrdersService {
           },
         },
       });
-    });
+    }, { timeout: 20000, maxWait: 10000 });
 
     const updatedRecord = updatedOrder as typeof updatedOrder & {
       branch?: unknown;
