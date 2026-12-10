@@ -38,6 +38,7 @@ export class AuthService {
         email,
         passwordHash,
         fullName: dto.fullName.trim(),
+        phone: dto.phone?.trim() || null,
         role: Role.CUSTOMER,
       },
       select: {

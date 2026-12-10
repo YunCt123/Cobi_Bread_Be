@@ -12,7 +12,29 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateIf,
+  ValidateNested,
 } from 'class-validator';
+
+export class B2bRfqItemInputDto {
+  @ApiProperty({ example: 'uuid-product-id' })
+  @IsString()
+  @IsNotEmpty({ message: 'productId không được để trống' })
+  productId!: string;
+
+  @ApiPropertyOptional({
+    example: 100,
+    minimum: 1,
+    nullable: true,
+    description: 'Số lượng dự kiến (không bắt buộc)',
+  })
+  @IsOptional()
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @Type(() => Number)
+  @IsInt()
+  @Min(1, { message: 'quantity phải tối thiểu là 1' })
+  quantity?: number | null;
+}
 
 export class CreateB2bRfqDto {
   @ApiProperty({ example: 'The Coffee House - Q7' })
@@ -48,7 +70,7 @@ export class CreateB2bRfqDto {
   expectedVolume!: string;
 
   @ApiPropertyOptional({
-    description: 'Danh sách các dòng sản phẩm sỉ quan tâm',
+    description: 'Danh sách nhóm/dòng sản phẩm sỉ quan tâm (tương thích ngược)',
     type: [String],
     example: ['Bánh Mì Đông Lạnh B2B', 'Bánh Mì Que'],
   })
@@ -56,6 +78,16 @@ export class CreateB2bRfqDto {
   @IsArray()
   @IsString({ each: true })
   productInterests?: string[];
+
+  @ApiPropertyOptional({
+    description: 'Danh sách sản phẩm cụ thể cần báo giá kèm số lượng dự kiến',
+    type: [B2bRfqItemInputDto],
+  })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => B2bRfqItemInputDto)
+  items?: B2bRfqItemInputDto[];
 
   @ApiPropertyOptional({ example: 'Cần giao hàng lúc 6h sáng mỗi ngày' })
   @IsOptional()

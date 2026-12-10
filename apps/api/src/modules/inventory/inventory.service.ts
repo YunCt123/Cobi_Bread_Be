@@ -11,6 +11,7 @@ import { QueryBatchesDto } from './dto/query-batches.dto.js';
 import { CreateBatchDto } from './dto/create-batch.dto.js';
 import { UpdateBatchDto } from './dto/update-batch.dto.js';
 import { AvailabilityQueryDto } from './dto/availability-query.dto.js';
+import { DisposeBatchDto } from './dto/dispose-batch.dto.js';
 
 @Injectable()
 export class InventoryService {
@@ -18,6 +19,55 @@ export class InventoryService {
     private readonly prisma: PrismaService,
     private readonly realtimeService: RealtimeService,
   ) {}
+
+  /**
+   * Đồng bộ nhất quán các lô AVAILABLE đã quá expiresAt sang EXPIRED
+   * và phát realtime `inventory:updated` (action: 'expired') cho từng cặp chi nhánh/sản phẩm.
+   */
+  async syncExpiredBatches(branchId?: string): Promise<number> {
+    const now = new Date();
+    const expiredCandidates = await this.prisma.inventoryBatch.findMany({
+      where: {
+        status: BatchStatus.AVAILABLE,
+        expiresAt: { lte: now },
+        ...(branchId && { branchId }),
+      },
+      select: {
+        id: true,
+        branchId: true,
+        productId: true,
+      },
+    });
+
+    if (expiredCandidates.length === 0) {
+      return 0;
+    }
+
+    const ids = expiredCandidates.map((b) => b.id);
+    await this.prisma.inventoryBatch.updateMany({
+      where: {
+        id: { in: ids },
+        status: BatchStatus.AVAILABLE,
+      },
+      data: {
+        status: BatchStatus.EXPIRED,
+      },
+    });
+
+    const emittedPairs = new Set<string>();
+    for (const batch of expiredCandidates) {
+      const key = `${batch.branchId}:${batch.productId}`;
+      if (emittedPairs.has(key)) continue;
+      emittedPairs.add(key);
+      this.realtimeService.emitInventoryUpdated({
+        branchId: batch.branchId,
+        productId: batch.productId,
+        action: 'expired',
+      });
+    }
+
+    return expiredCandidates.length;
+  }
 
   async findBatches(
     query: QueryBatchesDto,
@@ -36,6 +86,11 @@ export class InventoryService {
       where.branchId = query.branchId;
     }
 
+    // Quét đồng bộ lô quá hạn sang EXPIRED trước khi đọc danh sách
+    await this.syncExpiredBatches(
+      typeof where.branchId === 'string' ? where.branchId : undefined,
+    );
+
     if (query.productId) {
       where.productId = query.productId;
     }
@@ -49,9 +104,10 @@ export class InventoryService {
       const targetDate = new Date(
         now.getTime() + query.expiringWithinDays * 24 * 60 * 60 * 1000,
       );
+      where.status = BatchStatus.AVAILABLE;
       where.expiresAt = {
         lte: targetDate,
-        gte: now, // Chưa hết hạn
+        gt: now, // Chưa hết hạn
       };
       where.quantity = { gt: 0 }; // Còn tồn kho
     }
@@ -83,6 +139,13 @@ export class InventoryService {
           },
         },
         receivedBy: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+          },
+        },
+        disposedBy: {
           select: {
             id: true,
             fullName: true,
@@ -225,6 +288,87 @@ export class InventoryService {
     return updated;
   }
 
+  async disposeBatch(
+    id: string,
+    dto: DisposeBatchDto,
+    userRole: Role,
+    userId: string,
+    userBranchId?: string | null,
+  ) {
+    const existing = await this.prisma.inventoryBatch.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Không tìm thấy lô hàng với ID: ${id}`);
+    }
+
+    if (userRole === Role.BRANCH_MANAGER) {
+      if (!userBranchId || existing.branchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền xuất hủy lô hàng thuộc chi nhánh của mình',
+        );
+      }
+    }
+
+    const now = new Date();
+    const effectiveStatus =
+      existing.status === BatchStatus.AVAILABLE && existing.expiresAt <= now
+        ? BatchStatus.EXPIRED
+        : existing.status;
+
+    if (effectiveStatus !== BatchStatus.EXPIRED) {
+      if (effectiveStatus === BatchStatus.AVAILABLE) {
+        throw new BadRequestException(
+          'Không thể xuất hủy lô hàng chưa hết hạn (AVAILABLE)',
+        );
+      }
+      if (effectiveStatus === BatchStatus.DISPOSED) {
+        throw new BadRequestException(
+          'Lô hàng này đã được xuất hủy (DISPOSED) trước đó',
+        );
+      }
+      throw new BadRequestException(
+        `Chỉ được xuất hủy lô hàng ở trạng thái EXPIRED (Trạng thái hiện tại: ${effectiveStatus})`,
+      );
+    }
+
+    const updated = await this.prisma.inventoryBatch.update({
+      where: { id },
+      data: {
+        status: BatchStatus.DISPOSED,
+        disposedAt: now,
+        disposedById: userId,
+        disposalReason: dto.reason.trim(),
+      },
+      include: {
+        product: true,
+        branch: true,
+        receivedBy: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+          },
+        },
+        disposedBy: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+          },
+        },
+      },
+    });
+
+    this.realtimeService.emitInventoryUpdated({
+      branchId: updated.branchId,
+      productId: updated.productId,
+      action: 'disposed',
+    });
+
+    return updated;
+  }
+
   async updateBatch(
     id: string,
     dto: UpdateBatchDto,
@@ -326,6 +470,8 @@ export class InventoryService {
     if (!branchId) {
       throw new BadRequestException('branchId là bắt buộc');
     }
+
+    await this.syncExpiredBatches(branchId);
 
     const now = new Date();
 
@@ -465,66 +611,95 @@ export class InventoryService {
   }
 
   async getAlerts() {
+    await this.syncExpiredBatches();
+
     const now = new Date();
     const twoDaysLater = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
 
-    const [expiringBatches, lowStockProducts] = await Promise.all([
-      this.prisma.inventoryBatch.findMany({
-        where: {
-          status: BatchStatus.AVAILABLE,
-          quantity: { gt: 0 },
-          expiresAt: {
-            gte: now,
-            lte: twoDaysLater,
-          },
-        },
-        include: {
-          product: {
-            select: {
-              id: true,
-              name: true,
-              nameEn: true,
-              sku: true,
-              storageType: true,
+    const [expiringBatches, expiredBatches, lowStockProducts] =
+      await Promise.all([
+        this.prisma.inventoryBatch.findMany({
+          where: {
+            status: BatchStatus.AVAILABLE,
+            quantity: { gt: 0 },
+            expiresAt: {
+              gt: now,
+              lte: twoDaysLater,
             },
           },
-          branch: {
-            select: {
-              id: true,
-              name: true,
-              nameEn: true,
+          include: {
+            product: {
+              select: {
+                id: true,
+                name: true,
+                nameEn: true,
+                sku: true,
+                storageType: true,
+              },
+            },
+            branch: {
+              select: {
+                id: true,
+                name: true,
+                nameEn: true,
+              },
             },
           },
-        },
-        orderBy: { expiresAt: 'asc' },
-      }),
-      this.prisma.product.findMany({
-        where: {
-          isActive: true,
-          quantity: { lte: 10 },
-        },
-        select: {
-          id: true,
-          name: true,
-          nameEn: true,
-          sku: true,
-          quantity: true,
-          storageType: true,
-          category: {
-            select: {
-              id: true,
-              name: true,
-              nameEn: true,
+          orderBy: { expiresAt: 'asc' },
+        }),
+        this.prisma.inventoryBatch.findMany({
+          where: {
+            status: BatchStatus.EXPIRED,
+            quantity: { gt: 0 },
+          },
+          include: {
+            product: {
+              select: {
+                id: true,
+                name: true,
+                nameEn: true,
+                sku: true,
+                storageType: true,
+              },
+            },
+            branch: {
+              select: {
+                id: true,
+                name: true,
+                nameEn: true,
+              },
             },
           },
-        },
-        orderBy: { quantity: 'asc' },
-      }),
-    ]);
+          orderBy: { expiresAt: 'asc' },
+        }),
+        this.prisma.product.findMany({
+          where: {
+            isActive: true,
+            quantity: { lte: 10 },
+          },
+          select: {
+            id: true,
+            name: true,
+            nameEn: true,
+            sku: true,
+            quantity: true,
+            storageType: true,
+            category: {
+              select: {
+                id: true,
+                name: true,
+                nameEn: true,
+              },
+            },
+          },
+          orderBy: { quantity: 'asc' },
+        }),
+      ]);
 
     return {
       generatedAt: now.toISOString(),
       expiringBatches,
+      expiredBatches,
       lowStockProducts,
     };
   }

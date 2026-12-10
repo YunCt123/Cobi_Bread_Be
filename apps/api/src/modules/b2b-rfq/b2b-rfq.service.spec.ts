@@ -20,6 +20,9 @@ describe('B2bRfqService & DTO Contract', () => {
       findUnique: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
     };
+    product: {
+      findMany: ReturnType<typeof vi.fn>;
+    };
   };
   let n8nMock: { emit: ReturnType<typeof vi.fn> };
   let realtimeMock: {
@@ -54,6 +57,9 @@ describe('B2bRfqService & DTO Contract', () => {
         findFirst: vi.fn(),
         findUnique: vi.fn(),
         update: vi.fn(),
+      },
+      product: {
+        findMany: vi.fn().mockResolvedValue([]),
       },
     };
     n8nMock = {
@@ -125,14 +131,17 @@ describe('B2bRfqService & DTO Contract', () => {
       'user-b2b-1',
     );
 
-    expect(prismaMock.b2bRfq.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        rfqCode: expect.stringMatching(/^RFQ-\d{8}-\d{4}$/),
-        userId: 'user-b2b-1',
-        businessType: BusinessType.CAFE,
-        productInterests: ['Bánh Mì Đông Lạnh B2B', 'Bánh Mì Que'],
+    expect(prismaMock.b2bRfq.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          rfqCode: expect.stringMatching(/^RFQ-\d{8}-\d{4}$/),
+          userId: 'user-b2b-1',
+          businessType: BusinessType.CAFE,
+          productInterests: ['Bánh Mì Đông Lạnh B2B', 'Bánh Mì Que'],
+        }),
+        include: expect.objectContaining({ items: expect.any(Object) }),
       }),
-    });
+    );
     expect(created.rfqCode).toMatch(/^RFQ-\d{8}-\d{4}$/);
     expect(created.productInterests).toEqual([
       'Bánh Mì Đông Lạnh B2B',
@@ -178,24 +187,27 @@ describe('B2bRfqService & DTO Contract', () => {
 
     const list = await service.findMyRfqs('user-b2b-1', 'B@SUNRISE.VN');
 
-    expect(prismaMock.b2bRfq.findMany).toHaveBeenCalledWith({
-      where: {
-        OR: [
-          { userId: 'user-b2b-1' },
-          {
-            email: {
-              equals: 'B@SUNRISE.VN',
-              mode: 'insensitive',
+    expect(prismaMock.b2bRfq.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          OR: [
+            { userId: 'user-b2b-1' },
+            {
+              email: {
+                equals: 'B@SUNRISE.VN',
+                mode: 'insensitive',
+              },
             },
-          },
-        ],
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+          ],
+        },
+        include: expect.objectContaining({ items: expect.any(Object) }),
+        orderBy: { createdAt: 'desc' },
+      }),
+    );
     expect(list).toEqual([sampleRfq]);
   });
 
-  it('trackRfq should return matching RFQ (including adminNote) and throw 404 when not found', async () => {
+  it('trackRfq should return matching RFQ (including adminNote & items) and throw 404 when not found', async () => {
     const quotedRfq = {
       ...sampleRfq,
       status: B2bRfqStatus.QUOTED,
@@ -205,12 +217,15 @@ describe('B2bRfqService & DTO Contract', () => {
 
     const found = await service.trackRfq('rfq-20261130-4521', 'B@SUNRISE.VN');
     expect(found.adminNote).toBe('Đã báo giá chiết khấu 12%');
-    expect(prismaMock.b2bRfq.findFirst).toHaveBeenCalledWith({
-      where: {
-        rfqCode: { equals: 'rfq-20261130-4521', mode: 'insensitive' },
-        email: { equals: 'B@SUNRISE.VN', mode: 'insensitive' },
-      },
-    });
+    expect(prismaMock.b2bRfq.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          rfqCode: { equals: 'rfq-20261130-4521', mode: 'insensitive' },
+          email: { equals: 'B@SUNRISE.VN', mode: 'insensitive' },
+        },
+        include: expect.objectContaining({ items: expect.any(Object) }),
+      }),
+    );
 
     prismaMock.b2bRfq.findFirst.mockResolvedValueOnce(null);
     await expect(
@@ -256,12 +271,15 @@ describe('B2bRfqService & DTO Contract', () => {
       limit: 10,
     });
 
-    expect(prismaMock.b2bRfq.findMany).toHaveBeenCalledWith({
-      where: { status: B2bRfqStatus.NEW },
-      orderBy: { createdAt: 'desc' },
-      skip: 0,
-      take: 10,
-    });
+    expect(prismaMock.b2bRfq.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { status: B2bRfqStatus.NEW },
+        include: expect.objectContaining({ items: expect.any(Object) }),
+        orderBy: { createdAt: 'desc' },
+        skip: 0,
+        take: 10,
+      }),
+    );
     expect(result.meta).toEqual({
       total: 1,
       page: 1,
@@ -288,13 +306,114 @@ describe('B2bRfqService & DTO Contract', () => {
       adminNote: 'Đã gửi bảng giá sỉ Q4',
     });
 
-    expect(prismaMock.b2bRfq.update).toHaveBeenCalledWith({
-      where: { id: 'rfq-1' },
-      data: {
-        status: B2bRfqStatus.QUOTED,
-        adminNote: 'Đã gửi bảng giá sỉ Q4',
-      },
-    });
+    expect(prismaMock.b2bRfq.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'rfq-1' },
+        data: {
+          status: B2bRfqStatus.QUOTED,
+          adminNote: 'Đã gửi bảng giá sỉ Q4',
+        },
+        include: expect.objectContaining({ items: expect.any(Object) }),
+      }),
+    );
     expect(updated.adminNote).toBe('Đã gửi bảng giá sỉ Q4');
+  });
+
+  it('create with items (BE-2) should validate products, persist items, and send productNames to n8n', async () => {
+    prismaMock.product.findMany.mockResolvedValueOnce([
+      { id: 'prod-1' },
+      { id: 'prod-2' },
+    ]);
+    prismaMock.b2bRfq.create.mockResolvedValueOnce({
+      ...sampleRfq,
+      items: [
+        {
+          id: 'item-1',
+          rfqId: 'rfq-1',
+          productId: 'prod-1',
+          quantity: 120,
+          product: {
+            id: 'prod-1',
+            sku: 'CB-B2B-1',
+            name: 'Bánh Mì Baguette Đông Lạnh',
+            nameEn: 'Frozen Baguette',
+          },
+        },
+        {
+          id: 'item-2',
+          rfqId: 'rfq-1',
+          productId: 'prod-2',
+          quantity: null,
+          product: {
+            id: 'prod-2',
+            sku: 'CB-B2B-2',
+            name: 'Bánh Mì Que',
+            nameEn: 'Breadsticks',
+          },
+        },
+      ],
+    });
+
+    const created = await service.create(
+      {
+        companyName: 'Sunrise Cafe',
+        contactName: 'Trần B',
+        email: 'b@sunrise.vn',
+        phone: '0909999888',
+        businessType: BusinessType.CAFE,
+        expectedVolume: '300 bánh/ngày',
+        items: [
+          { productId: 'prod-1', quantity: 100 },
+          { productId: 'prod-1', quantity: 20 },
+          { productId: 'prod-2' },
+        ],
+      },
+      'user-b2b-1',
+    );
+
+    expect(prismaMock.b2bRfq.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          items: {
+            create: [
+              { productId: 'prod-1', quantity: 120 },
+              { productId: 'prod-2', quantity: null },
+            ],
+          },
+        }),
+      }),
+    );
+    expect(created.items).toHaveLength(2);
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'b2b-rfq',
+      expect.objectContaining({
+        productNames: ['Bánh Mì Baguette Đông Lạnh', 'Bánh Mì Que'],
+        items: expect.arrayContaining([
+          expect.objectContaining({
+            productId: 'prod-1',
+            sku: 'CB-B2B-1',
+            name: 'Bánh Mì Baguette Đông Lạnh',
+            quantity: 120,
+          }),
+        ]),
+      }),
+    );
+  });
+
+  it('create with non-existent productId in items should throw 400 BadRequestException', async () => {
+    prismaMock.product.findMany.mockResolvedValueOnce([{ id: 'prod-1' }]);
+
+    await expect(
+      service.create({
+        companyName: 'Sunrise Cafe',
+        contactName: 'Trần B',
+        email: 'b@sunrise.vn',
+        phone: '0909999888',
+        businessType: BusinessType.CAFE,
+        expectedVolume: '100 bánh/ngày',
+        items: [{ productId: 'prod-1' }, { productId: 'missing-prod' }],
+      }),
+    ).rejects.toThrow(BadRequestException);
+    expect(prismaMock.b2bRfq.create).not.toHaveBeenCalled();
   });
 });
