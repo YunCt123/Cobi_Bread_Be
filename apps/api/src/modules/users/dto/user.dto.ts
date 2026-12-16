@@ -43,6 +43,13 @@ export class QueryUsersDto {
   @IsOptional()
   @Type(() => Number)
   limit?: number = 20;
+
+  @ApiPropertyOptional({
+    description: 'Lọc theo chi nhánh; UNASSIGNED = chưa gán chi nhánh',
+  })
+  @IsString()
+  @IsOptional()
+  branchId?: string;
 }
 
 export class CreateUserDto {

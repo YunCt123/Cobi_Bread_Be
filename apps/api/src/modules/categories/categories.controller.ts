@@ -32,8 +32,23 @@ export class CategoriesController {
   @Get()
   @ApiOperation({ summary: 'Danh sách danh mục sản phẩm (?lang=vi|en)' })
   @ApiQuery({ name: 'lang', required: false, enum: ['vi', 'en'] })
-  async findAll(@Query('lang') lang?: string) {
-    return this.categoriesService.findAll(lang);
+  async findAll(
+    @Query('lang') lang?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('search') search?: string,
+  ) {
+    const parsePositiveInt = (value?: string) => {
+      const parsed = Number(value);
+      return value !== undefined && Number.isFinite(parsed) && parsed >= 1
+        ? Math.floor(parsed)
+        : undefined;
+    };
+    return this.categoriesService.findAll(lang, {
+      page: parsePositiveInt(page),
+      limit: parsePositiveInt(limit),
+      search,
+    });
   }
 
   @Get(':id')

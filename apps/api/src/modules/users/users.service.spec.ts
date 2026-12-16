@@ -13,6 +13,7 @@ describe('UsersService', () => {
     user: {
       count: ReturnType<typeof vi.fn>;
       findMany: ReturnType<typeof vi.fn>;
+      groupBy: ReturnType<typeof vi.fn>;
       findUnique: ReturnType<typeof vi.fn>;
       create: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
@@ -28,6 +29,7 @@ describe('UsersService', () => {
       user: {
         count: vi.fn(),
         findMany: vi.fn(),
+        groupBy: vi.fn().mockResolvedValue([]),
         findUnique: vi.fn(),
         create: vi.fn(),
         update: vi.fn(),
