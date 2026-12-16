@@ -116,6 +116,13 @@ export class QueryB2bRfqDto {
   @Min(1)
   @Max(100)
   limit?: number;
+
+  @ApiPropertyOptional({
+    description: 'Tìm theo mã RFQ, công ty, người liên hệ, email, SĐT, ngành, ghi chú',
+  })
+  @IsOptional()
+  @IsString()
+  search?: string;
 }
 
 export class TrackB2bRfqDto {

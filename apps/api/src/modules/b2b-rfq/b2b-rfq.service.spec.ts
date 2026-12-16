@@ -16,6 +16,7 @@ describe('B2bRfqService & DTO Contract', () => {
       create: ReturnType<typeof vi.fn>;
       findMany: ReturnType<typeof vi.fn>;
       count: ReturnType<typeof vi.fn>;
+      groupBy: ReturnType<typeof vi.fn>;
       findFirst: ReturnType<typeof vi.fn>;
       findUnique: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
@@ -54,6 +55,7 @@ describe('B2bRfqService & DTO Contract', () => {
         create: vi.fn(),
         findMany: vi.fn(),
         count: vi.fn(),
+        groupBy: vi.fn().mockResolvedValue([]),
         findFirst: vi.fn(),
         findUnique: vi.fn(),
         update: vi.fn(),
@@ -285,6 +287,7 @@ describe('B2bRfqService & DTO Contract', () => {
       page: 1,
       limit: 10,
       totalPages: 1,
+      statusCounts: { ALL: 0 },
     });
   });
 

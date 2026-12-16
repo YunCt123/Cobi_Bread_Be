@@ -47,19 +47,57 @@ export class CategoriesService {
     private readonly realtimeService: RealtimeService,
   ) {}
 
-  async findAll(lang: string = 'vi') {
-    const items = await this.prisma.category.findMany({
-      orderBy: {
-        displayOrder: 'asc',
-      },
-      include: {
-        _count: {
-          select: { products: true },
-        },
-      },
-    });
+  async findAll(
+    lang: string = 'vi',
+    query?: { page?: number; limit?: number; search?: string },
+  ) {
+    const search = query?.search?.trim();
+    const where = search
+      ? {
+          OR: [
+            { name: { contains: search, mode: 'insensitive' as const } },
+            { nameEn: { contains: search, mode: 'insensitive' as const } },
+            { slug: { contains: search, mode: 'insensitive' as const } },
+          ],
+        }
+      : {};
 
-    return items.map((cat) => formatCategory(cat, lang));
+    const isPaginated =
+      query?.page !== undefined || query?.limit !== undefined;
+    const page = Math.max(1, query?.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query?.limit ?? 10));
+
+    const [total, items] = await Promise.all([
+      isPaginated
+        ? this.prisma.category.count({ where })
+        : Promise.resolve(0),
+      this.prisma.category.findMany({
+        where,
+        orderBy: {
+          displayOrder: 'asc',
+        },
+        ...(isPaginated ? { skip: (page - 1) * limit, take: limit } : {}),
+        include: {
+          _count: {
+            select: { products: true },
+          },
+        },
+      }),
+    ]);
+
+    const data = items.map((cat) => formatCategory(cat, lang));
+    if (!isPaginated) {
+      return data;
+    }
+    return {
+      data,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
   }
 
   async findOne(id: string, lang: string = 'vi') {
