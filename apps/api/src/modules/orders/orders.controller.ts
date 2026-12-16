@@ -16,6 +16,7 @@ import type { Request } from 'express';
 import { JwtService } from '@nestjs/jwt';
 import { Role } from '@prisma/client';
 import { OrdersService } from './orders.service.js';
+import { PaymentsService } from '../payments/payments.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
@@ -31,6 +32,7 @@ import type { CurrentUserPayload } from '../../common/decorators/current-user.de
 export class OrdersController {
   constructor(
     private readonly ordersService: OrdersService,
+    private readonly paymentsService: PaymentsService,
     private readonly jwtService: JwtService,
   ) {}
 
@@ -84,6 +86,74 @@ export class OrdersController {
     return this.ordersService.findAll(
       query,
       user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Post(':id/pay/vnpay')
+  @UseGuards(JwtAuthGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Khởi tạo link thanh toán VNPAY Sandbox/Production (chỉ chủ đơn / Admin, cho đơn BANK_TRANSFER chưa PAID)',
+  })
+  async payWithVnpay(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+    @Req() req: Request,
+    @Body() body?: { locale?: 'vn' | 'en' },
+  ) {
+    const forwardedFor = req.headers['x-forwarded-for'];
+    const rawIp =
+      (Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor) ??
+      req.ip ??
+      req.socket?.remoteAddress;
+
+    return this.paymentsService.createVnpayPaymentForOrder(
+      id,
+      user.role as Role,
+      user.userId,
+      rawIp,
+      body?.locale,
+    );
+  }
+
+  @Get(':id/payment-info')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Lấy trạng thái thanh toán hiện tại của đơn hàng từ DB (chủ đơn / Admin / Branch Manager)',
+  })
+  async getPaymentInfo(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.paymentsService.getOrderPaymentInfo(
+      id,
+      user.role as Role,
+      user.userId,
+      user.branchId,
+    );
+  }
+
+  @Get(':id/packing-slip')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Dữ liệu chuẩn hóa cho in phiếu soạn bánh (ADMIN / BRANCH_MANAGER đúng chi nhánh)',
+  })
+  async getPackingSlip(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.getPackingSlip(
+      id,
+      user.role as Role,
+      user.userId,
       user.branchId,
     );
   }

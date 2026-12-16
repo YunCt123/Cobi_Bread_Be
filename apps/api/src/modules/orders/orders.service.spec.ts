@@ -497,4 +497,98 @@ describe('OrdersService', () => {
       service.findOne('missing-order', Role.ADMIN, 'admin-1'),
     ).rejects.toThrow(NotFoundException);
   });
+
+  it('getPackingSlip (BE-6) should return complete standardized packing slip data and enforce branch scope', async () => {
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-slip-1',
+      orderCode: 'CB-20261210-1234',
+      userId: 'cust-1',
+      branchId: 'branch-q7',
+      status: OrderStatus.CONFIRMED,
+      paymentMethod: PaymentMethod.BANK_TRANSFER,
+      paymentStatus: PaymentStatus.PAID,
+      paidAt: new Date('2026-12-10T07:05:00.000Z'),
+      paymentReference: 'VNP123',
+      deliveryType: DeliveryType.EXPRESS_NOW,
+      customerEmail: 'khach@cobibread.vn',
+      discountAmount: 10000,
+      totalAmount: 50000,
+      shippingAddress: {
+        recipientName: 'Trần An',
+        phone: '0909000111',
+        address: '69 Hoàng Văn Thái',
+      },
+      note: 'Bỏ thêm tương ớt',
+      createdAt: new Date('2026-12-10T07:00:00.000Z'),
+      branch: {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        nameEn: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái, Q7',
+        phone: '028 5411 7799',
+      },
+      user: {
+        id: 'cust-1',
+        email: 'khach@cobibread.vn',
+        fullName: 'Trần An',
+        phone: '0909000111',
+      },
+      items: [
+        {
+          id: 'oi-1',
+          productId: 'prod-1',
+          batchId: 'batch-1',
+          quantity: 2,
+          unitPrice: 30000,
+          product: {
+            id: 'prod-1',
+            sku: 'CB-BMKT-75',
+            name: 'Bánh Mì Kem Tươi',
+            nameEn: 'Fresh Cream Bread',
+            storageType: StorageType.FRESH,
+            netWeightG: 75,
+          },
+          batch: {
+            id: 'batch-1',
+            batchCode: 'BATCH-20261210',
+            manufacturedAt: new Date('2026-12-10T00:00:00.000Z'),
+            expiresAt: new Date('2026-12-13T00:00:00.000Z'),
+          },
+        },
+      ],
+    });
+    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { branchId: 'branch-q7', productId: 'prod-1', quantity: 18 },
+    ]);
+
+    const slip = await service.getPackingSlip(
+      'order-slip-1',
+      Role.BRANCH_MANAGER,
+      'mgr-q7',
+      'branch-q7',
+    );
+
+    expect(slip.orderCode).toBe('CB-20261210-1234');
+    expect(slip.customer).toEqual({
+      name: 'Trần An',
+      phone: '0909000111',
+      email: 'khach@cobibread.vn',
+    });
+    expect(slip.branch?.phone).toBe('028 5411 7799');
+    expect(slip.totalItems).toBe(2);
+    expect(slip.subtotal).toBe(60000);
+    expect(slip.discountAmount).toBe(10000);
+    expect(slip.totalAmount).toBe(50000);
+    expect(slip.items[0]).toEqual(
+      expect.objectContaining({
+        sku: 'CB-BMKT-75',
+        storageType: StorageType.FRESH,
+        netWeightG: 75,
+        lineTotal: 60000,
+        batchCode: 'BATCH-20261210',
+        currentBranchRemainingQty: 18,
+      }),
+    );
+  });
 });

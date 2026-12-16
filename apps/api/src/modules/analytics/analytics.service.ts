@@ -1,14 +1,45 @@
+import { Injectable, ForbiddenException } from '@nestjs/common';
 import {
-  Injectable,
-  ForbiddenException,
-} from '@nestjs/common';
-import { OrderStatus, Prisma, Role, StorageType } from '@prisma/client';
+  BatchStatus,
+  OrderStatus,
+  PaymentMethod,
+  PaymentStatus,
+  Prisma,
+  Role,
+  StorageType,
+} from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import {
   AdminOverviewQueryDto,
   BranchOverviewQueryDto,
   TrackVisitDto,
 } from './dto/analytics.dto.js';
+
+const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
+
+/**
+ * Tiêu chí chuẩn hóa Top 5 sản phẩm bán chạy nhất:
+ * - Loại bỏ hoàn toàn đơn CANCELLED.
+ * - Chỉ tính các đơn đã hoàn tất (DELIVERED) hoặc đã thanh toán (status = PAID hoặc paymentStatus = PAID).
+ * - Xếp hạng theo tổng số lượng bán giảm dần (quantitySold DESC), hòa xếp theo doanh thu (revenue DESC),
+ *   tiếp theo productId ASC; giới hạn 5 sản phẩm.
+ */
+export const TOP_PRODUCTS_CRITERIA =
+  'DELIVERED_OR_PAID_EXCLUDING_CANCELLED_BY_QUANTITY_DESC';
+
+function isEligibleForTopProducts(order: {
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+}): boolean {
+  if (order.status === OrderStatus.CANCELLED) {
+    return false;
+  }
+  return (
+    order.status === OrderStatus.DELIVERED ||
+    order.status === OrderStatus.PAID ||
+    order.paymentStatus === PaymentStatus.PAID
+  );
+}
 
 function parseRangeDays(range?: string): number {
   if (range === '7d') return 7;
@@ -17,18 +48,26 @@ function parseRangeDays(range?: string): number {
 }
 
 function toDateKey(date: Date): string {
-  return date.toISOString().slice(0, 10);
+  return new Date(date.getTime() + VN_OFFSET_MS).toISOString().slice(0, 10);
 }
 
-function buildDateBuckets(days: number, now: Date): {
+function buildDateBuckets(
+  days: number,
+  now: Date,
+): {
   startDate: Date;
   dateKeys: string[];
 } {
   const dayMs = 24 * 60 * 60 * 1000;
-  const todayUtcStart = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+  const vnNow = new Date(now.getTime() + VN_OFFSET_MS);
+  const vnTodayStartUtc = new Date(
+    Date.UTC(
+      vnNow.getUTCFullYear(),
+      vnNow.getUTCMonth(),
+      vnNow.getUTCDate(),
+    ) - VN_OFFSET_MS,
   );
-  const startDate = new Date(todayUtcStart.getTime() - (days - 1) * dayMs);
+  const startDate = new Date(vnTodayStartUtc.getTime() - (days - 1) * dayMs);
 
   const dateKeys: string[] = [];
   for (let i = 0; i < days; i++) {
@@ -37,6 +76,135 @@ function buildDateBuckets(days: number, now: Date): {
   }
 
   return { startDate, dateKeys };
+}
+
+function buildOrderStatusBreakdown(
+  orders: Array<{ status: OrderStatus; totalAmount: number }>,
+) {
+  const allStatuses: OrderStatus[] = [
+    OrderStatus.PENDING,
+    OrderStatus.PAID,
+    OrderStatus.CONFIRMED,
+    OrderStatus.PROCESSING,
+    OrderStatus.SHIPPING,
+    OrderStatus.DELIVERED,
+    OrderStatus.CANCELLED,
+  ];
+  const map = new Map<OrderStatus, { count: number; revenue: number }>();
+  for (const st of allStatuses) {
+    map.set(st, { count: 0, revenue: 0 });
+  }
+  for (const order of orders) {
+    const entry = map.get(order.status);
+    if (entry) {
+      entry.count += 1;
+      entry.revenue += order.totalAmount;
+    }
+  }
+  return allStatuses.map((status) => ({
+    status,
+    count: map.get(status)!.count,
+    revenue: map.get(status)!.revenue,
+  }));
+}
+
+function buildPaymentMethodBreakdown(
+  orders: Array<{
+    status: OrderStatus;
+    paymentMethod: PaymentMethod;
+    totalAmount: number;
+  }>,
+) {
+  const allMethods: PaymentMethod[] = [
+    PaymentMethod.COD,
+    PaymentMethod.BANK_TRANSFER,
+  ];
+  const map = new Map<PaymentMethod, { count: number; revenue: number }>();
+  for (const pm of allMethods) {
+    map.set(pm, { count: 0, revenue: 0 });
+  }
+  for (const order of orders) {
+    if (order.status === OrderStatus.CANCELLED) continue;
+    const entry = map.get(order.paymentMethod);
+    if (entry) {
+      entry.count += 1;
+      entry.revenue += order.totalAmount;
+    }
+  }
+  return allMethods.map((paymentMethod) => ({
+    paymentMethod,
+    count: map.get(paymentMethod)!.count,
+    revenue: map.get(paymentMethod)!.revenue,
+  }));
+}
+
+function aggregateTopProducts(
+  orders: Array<{
+    status: OrderStatus;
+    paymentStatus: PaymentStatus;
+    items: Array<{
+      quantity: number;
+      unitPrice: number;
+      product: {
+        id: string;
+        sku: string;
+        name: string;
+        nameEn: string | null;
+        images: unknown;
+      } | null;
+    }>;
+  }>,
+) {
+  const productStatsMap = new Map<
+    string,
+    {
+      productId: string;
+      sku: string;
+      name: string;
+      nameEn: string | null;
+      image: string | null;
+      images: unknown[];
+      quantitySold: number;
+      revenue: number;
+    }
+  >();
+
+  for (const order of orders) {
+    if (!isEligibleForTopProducts(order)) continue;
+
+    for (const item of order.items) {
+      const prod = item.product;
+      if (!prod) continue;
+      const lineRevenue = item.quantity * item.unitPrice;
+      const existing = productStatsMap.get(prod.id);
+
+      if (existing) {
+        existing.quantitySold += item.quantity;
+        existing.revenue += lineRevenue;
+      } else {
+        const imgs = Array.isArray(prod.images) ? prod.images : [];
+        productStatsMap.set(prod.id, {
+          productId: prod.id,
+          sku: prod.sku,
+          name: prod.name,
+          nameEn: prod.nameEn,
+          image: (imgs[0] as string) ?? null,
+          images: imgs,
+          quantitySold: item.quantity,
+          revenue: lineRevenue,
+        });
+      }
+    }
+  }
+
+  return Array.from(productStatsMap.values())
+    .sort(
+      (a, b) =>
+        b.quantitySold - a.quantitySold ||
+        b.revenue - a.revenue ||
+        a.productId.localeCompare(b.productId),
+    )
+    .slice(0, 5);
 }
 
 @Injectable()
@@ -64,6 +232,7 @@ export class AnalyticsService {
       branches,
       categories,
       expiringSoonBatchesCount,
+      expiredBatchesCount,
       pendingOrdersCount,
     ] = await Promise.all([
       this.prisma.order.findMany({
@@ -110,11 +279,21 @@ export class AnalyticsService {
       }),
       this.prisma.inventoryBatch.count({
         where: {
+          status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: {
             gt: now,
             lte: twoDaysLater,
           },
+        },
+      }),
+      this.prisma.inventoryBatch.count({
+        where: {
+          quantity: { gt: 0 },
+          OR: [
+            { status: BatchStatus.EXPIRED },
+            { status: BatchStatus.AVAILABLE, expiresAt: { lte: now } },
+          ],
         },
       }),
       this.prisma.order.count({
@@ -127,6 +306,15 @@ export class AnalyticsService {
     const validOrders = ordersInRange.filter(
       (o) => o.status !== OrderStatus.CANCELLED,
     );
+    const completedOrdersCount = ordersInRange.filter(
+      (o) => o.status === OrderStatus.DELIVERED,
+    ).length;
+    const cancelledOrdersCount = ordersInRange.filter(
+      (o) => o.status === OrderStatus.CANCELLED,
+    ).length;
+    const paidOrdersCount = ordersInRange.filter((o) =>
+      isEligibleForTopProducts(o),
+    ).length;
 
     const totalRevenue = validOrders.reduce(
       (sum, o) => sum + o.totalAmount,
@@ -143,13 +331,25 @@ export class AnalyticsService {
         ? Number(((totalOrders / totalVisits) * 100).toFixed(2))
         : 0;
 
-    // Daily buckets for revenueSeries & trafficSeries
+    // Daily buckets theo giờ VN (Asia/Ho_Chi_Minh)
     const dailyMap = new Map<
       string,
-      { revenue: number; orders: number; visits: number }
+      {
+        revenue: number;
+        paidRevenue: number;
+        orders: number;
+        completedOrders: number;
+        visits: number;
+      }
     >();
     for (const key of dateKeys) {
-      dailyMap.set(key, { revenue: 0, orders: 0, visits: 0 });
+      dailyMap.set(key, {
+        revenue: 0,
+        paidRevenue: 0,
+        orders: 0,
+        completedOrders: 0,
+        visits: 0,
+      });
     }
 
     for (const order of ordersInRange) {
@@ -159,6 +359,12 @@ export class AnalyticsService {
         bucket.orders += 1;
         if (order.status !== OrderStatus.CANCELLED) {
           bucket.revenue += order.totalAmount;
+        }
+        if (order.status === OrderStatus.DELIVERED) {
+          bucket.completedOrders += 1;
+        }
+        if (isEligibleForTopProducts(order)) {
+          bucket.paidRevenue += order.totalAmount;
         }
       }
     }
@@ -176,7 +382,9 @@ export class AnalyticsService {
       return {
         date,
         revenue: b.revenue,
+        paidRevenue: b.paidRevenue,
         orders: b.orders,
+        completedOrders: b.completedOrders,
       };
     });
 
@@ -215,15 +423,17 @@ export class AnalyticsService {
         branchId: b.id,
         branchName: b.name,
         branchNameEn: b.nameEn,
+        region: b.region,
         revenue: stat.revenue,
         orders: stat.orders,
       };
     });
 
-    // Category breakdown & Top products (from non-cancelled orders)
+    // Category breakdown (từ các đơn không bị hủy)
     const categoryStatsMap = new Map<
       string,
       {
+        categoryId: string;
         categoryName: string;
         categoryNameEn: string | null;
         revenue: number;
@@ -232,6 +442,7 @@ export class AnalyticsService {
     >();
     for (const cat of categories) {
       categoryStatsMap.set(cat.id, {
+        categoryId: cat.id,
         categoryName: cat.name,
         categoryNameEn: cat.nameEn,
         revenue: 0,
@@ -239,49 +450,14 @@ export class AnalyticsService {
       });
     }
 
-    const productStatsMap = new Map<
-      string,
-      {
-        productId: string;
-        sku: string;
-        name: string;
-        nameEn: string | null;
-        image: string | null;
-        images: any;
-        quantitySold: number;
-        revenue: number;
-      }
-    >();
-
     for (const order of validOrders) {
       for (const item of order.items) {
-        const lineRevenue = item.quantity * item.unitPrice;
         const prod = item.product;
-
-        if (prod) {
-          const catStat = categoryStatsMap.get(prod.categoryId);
-          if (catStat) {
-            catStat.revenue += lineRevenue;
-            catStat.quantitySold += item.quantity;
-          }
-
-          const existingProd = productStatsMap.get(prod.id);
-          if (existingProd) {
-            existingProd.quantitySold += item.quantity;
-            existingProd.revenue += lineRevenue;
-          } else {
-            const imgs = Array.isArray(prod.images) ? prod.images : [];
-            productStatsMap.set(prod.id, {
-              productId: prod.id,
-              sku: prod.sku,
-              name: prod.name,
-              nameEn: prod.nameEn,
-              image: (imgs[0] as string) ?? null,
-              images: imgs,
-              quantitySold: item.quantity,
-              revenue: lineRevenue,
-            });
-          }
+        if (!prod) continue;
+        const catStat = categoryStatsMap.get(prod.categoryId);
+        if (catStat) {
+          catStat.revenue += item.quantity * item.unitPrice;
+          catStat.quantitySold += item.quantity;
         }
       }
     }
@@ -290,25 +466,33 @@ export class AnalyticsService {
       (a, b) => b.revenue - a.revenue,
     );
 
-    const topProducts = Array.from(productStatsMap.values())
-      .sort((a, b) => b.quantitySold - a.quantitySold || b.revenue - a.revenue)
-      .slice(0, 5);
+    // Top 5 sản phẩm bán chạy chuẩn hóa (BE-4)
+    const topProducts = aggregateTopProducts(ordersInRange);
+    const orderStatusBreakdown = buildOrderStatusBreakdown(ordersInRange);
+    const paymentMethodBreakdown = buildPaymentMethodBreakdown(ordersInRange);
 
     return {
       range: query.range ?? '30d',
+      topProductsCriteria: TOP_PRODUCTS_CRITERIA,
       kpis: {
         totalRevenue,
         totalOrders,
+        completedOrdersCount,
+        paidOrdersCount,
+        cancelledOrdersCount,
         averageOrderValue,
         totalVisits,
         conversionRate,
         expiringSoonBatchesCount,
+        expiredBatchesCount,
         pendingOrdersCount,
       },
       revenueSeries,
       trafficSeries,
       branchComparison,
       categoryBreakdown,
+      orderStatusBreakdown,
+      paymentMethodBreakdown,
       topProducts,
     };
   }
@@ -350,6 +534,7 @@ export class AnalyticsService {
       pendingOrdersCount,
       shippingOrdersCount,
       expiringSoonBatchesCount,
+      expiredBatchesCount,
       activeBatches,
       branchInfo,
     ] = await Promise.all([
@@ -390,6 +575,7 @@ export class AnalyticsService {
       this.prisma.inventoryBatch.count({
         where: {
           ...branchBatchWhere,
+          status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: {
             gt: now,
@@ -397,9 +583,20 @@ export class AnalyticsService {
           },
         },
       }),
+      this.prisma.inventoryBatch.count({
+        where: {
+          ...branchBatchWhere,
+          quantity: { gt: 0 },
+          OR: [
+            { status: BatchStatus.EXPIRED },
+            { status: BatchStatus.AVAILABLE, expiresAt: { lte: now } },
+          ],
+        },
+      }),
       this.prisma.inventoryBatch.findMany({
         where: {
           ...branchBatchWhere,
+          status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: { gt: now },
         },
@@ -424,10 +621,38 @@ export class AnalyticsService {
       .filter((o) => o.status !== OrderStatus.CANCELLED)
       .reduce((sum, o) => sum + o.totalAmount, 0);
 
-    // Daily revenueSeries
-    const dailyMap = new Map<string, { revenue: number; orders: number }>();
+    const validOrders = ordersInRange.filter(
+      (o) => o.status !== OrderStatus.CANCELLED,
+    );
+    const totalRevenue = validOrders.reduce((sum, o) => sum + o.totalAmount, 0);
+    const totalOrders = ordersInRange.length;
+    const completedOrdersCount = ordersInRange.filter(
+      (o) => o.status === OrderStatus.DELIVERED,
+    ).length;
+    const cancelledOrdersCount = ordersInRange.filter(
+      (o) => o.status === OrderStatus.CANCELLED,
+    ).length;
+    const paidOrdersCount = ordersInRange.filter((o) =>
+      isEligibleForTopProducts(o),
+    ).length;
+
+    // Daily revenueSeries theo giờ VN
+    const dailyMap = new Map<
+      string,
+      {
+        revenue: number;
+        paidRevenue: number;
+        orders: number;
+        completedOrders: number;
+      }
+    >();
     for (const key of dateKeys) {
-      dailyMap.set(key, { revenue: 0, orders: 0 });
+      dailyMap.set(key, {
+        revenue: 0,
+        paidRevenue: 0,
+        orders: 0,
+        completedOrders: 0,
+      });
     }
 
     for (const order of ordersInRange) {
@@ -438,6 +663,12 @@ export class AnalyticsService {
         if (order.status !== OrderStatus.CANCELLED) {
           bucket.revenue += order.totalAmount;
         }
+        if (order.status === OrderStatus.DELIVERED) {
+          bucket.completedOrders += 1;
+        }
+        if (isEligibleForTopProducts(order)) {
+          bucket.paidRevenue += order.totalAmount;
+        }
       }
     }
 
@@ -446,11 +677,13 @@ export class AnalyticsService {
       return {
         date,
         revenue: b.revenue,
+        paidRevenue: b.paidRevenue,
         orders: b.orders,
+        completedOrders: b.completedOrders,
       };
     });
 
-    // StorageType breakdown (FRESH vs FROZEN vs AMBIENT)
+    // StorageType breakdown (FRESH vs FROZEN vs AMBIENT — chỉ tính lô AVAILABLE còn hạn)
     const storageMap = new Map<
       StorageType,
       {
@@ -496,76 +729,46 @@ export class AnalyticsService {
       }
     }
 
-    const validOrders = ordersInRange.filter(
-      (o) => o.status !== OrderStatus.CANCELLED,
-    );
-
-    const productStatsMap = new Map<
-      string,
-      {
-        productId: string;
-        sku: string;
-        name: string;
-        nameEn: string | null;
-        image: string | null;
-        images: any;
-        quantitySold: number;
-        revenue: number;
-      }
-    >();
-
     for (const order of validOrders) {
       for (const item of order.items) {
-        const lineRevenue = item.quantity * item.unitPrice;
         const prod = item.product;
-
-        if (prod) {
-          const stStat = storageMap.get(prod.storageType);
-          if (stStat) {
-            stStat.revenue += lineRevenue;
-            stStat.quantitySold += item.quantity;
-          }
-
-          const existingProd = productStatsMap.get(prod.id);
-          if (existingProd) {
-            existingProd.quantitySold += item.quantity;
-            existingProd.revenue += lineRevenue;
-          } else {
-            const imgs = Array.isArray(prod.images) ? prod.images : [];
-            productStatsMap.set(prod.id, {
-              productId: prod.id,
-              sku: prod.sku,
-              name: prod.name,
-              nameEn: prod.nameEn,
-              image: (imgs[0] as string) ?? null,
-              images: imgs,
-              quantitySold: item.quantity,
-              revenue: lineRevenue,
-            });
-          }
+        if (!prod) continue;
+        const stStat = storageMap.get(prod.storageType);
+        if (stStat) {
+          stStat.revenue += item.quantity * item.unitPrice;
+          stStat.quantitySold += item.quantity;
         }
       }
     }
 
     const storageTypeBreakdown = Array.from(storageMap.values());
-    const topProducts = Array.from(productStatsMap.values())
-      .sort((a, b) => b.quantitySold - a.quantitySold || b.revenue - a.revenue)
-      .slice(0, 5);
+    const topProducts = aggregateTopProducts(ordersInRange);
+    const orderStatusBreakdown = buildOrderStatusBreakdown(ordersInRange);
+    const paymentMethodBreakdown = buildPaymentMethodBreakdown(ordersInRange);
 
     return {
       range: query.range ?? '30d',
+      topProductsCriteria: TOP_PRODUCTS_CRITERIA,
       branchId: targetBranchId ?? null,
       branchName: branchInfo?.name ?? 'Tất cả chi nhánh',
       branchNameEn: branchInfo?.nameEn ?? 'All Branches',
       kpis: {
         todayRevenue,
         todayOrders,
+        totalRevenue,
+        totalOrders,
+        completedOrdersCount,
+        paidOrdersCount,
+        cancelledOrdersCount,
         pendingOrdersCount,
         shippingOrdersCount,
         expiringSoonBatchesCount,
+        expiredBatchesCount,
       },
       revenueSeries,
       storageTypeBreakdown,
+      orderStatusBreakdown,
+      paymentMethodBreakdown,
       topProducts,
     };
   }

@@ -18,6 +18,7 @@ import { QueryBatchesDto } from './dto/query-batches.dto.js';
 import { CreateBatchDto } from './dto/create-batch.dto.js';
 import { UpdateBatchDto } from './dto/update-batch.dto.js';
 import { AvailabilityQueryDto } from './dto/availability-query.dto.js';
+import { DisposeBatchDto } from './dto/dispose-batch.dto.js';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../../common/guards/roles.guard.js';
 import { BranchScopeGuard } from '../../common/guards/branch-scope.guard.js';
@@ -106,6 +107,29 @@ export class InventoryController {
   ) {
     return this.inventoryService.receiveBatch(
       id,
+      user.role as Role,
+      user.userId,
+      user.branchId,
+    );
+  }
+
+  @Post('batches/:id/dispose')
+  @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @ApiBearerAuth()
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Xuất hủy lô hàng đã hết hạn (chỉ cho phép EXPIRED -> DISPOSED, ghi nhận người xử lý, thời gian và lý do)',
+  })
+  async disposeBatch(
+    @Param('id') id: string,
+    @Body() dto: DisposeBatchDto,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.inventoryService.disposeBatch(
+      id,
+      dto,
       user.role as Role,
       user.userId,
       user.branchId,

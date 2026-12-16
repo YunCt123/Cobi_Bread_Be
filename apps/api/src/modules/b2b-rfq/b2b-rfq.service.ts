@@ -14,6 +14,25 @@ import {
   UpdateB2bRfqStatusDto,
 } from './dto/b2b-rfq.dto.js';
 
+const RFQ_ITEMS_INCLUDE = {
+  items: {
+    include: {
+      product: {
+        select: {
+          id: true,
+          name: true,
+          nameEn: true,
+          sku: true,
+          price: true,
+          storageType: true,
+          images: true,
+        },
+      },
+    },
+    orderBy: { createdAt: 'asc' as const },
+  },
+} satisfies Prisma.B2bRfqInclude;
+
 @Injectable()
 export class B2bRfqService {
   constructor(
@@ -29,6 +48,49 @@ export class B2bRfqService {
   }
 
   async create(dto: CreateB2bRfqDto, userId?: string | null) {
+    const mergedItemsMap = new Map<string, number | null>();
+
+    if (dto.items && dto.items.length > 0) {
+      for (const item of dto.items) {
+        const pid = item.productId.trim();
+        if (!pid) continue;
+        const incomingQty =
+          typeof item.quantity === 'number' ? item.quantity : null;
+
+        if (mergedItemsMap.has(pid)) {
+          const prev = mergedItemsMap.get(pid) ?? null;
+          if (prev !== null && incomingQty !== null) {
+            mergedItemsMap.set(pid, prev + incomingQty);
+          } else {
+            mergedItemsMap.set(pid, prev ?? incomingQty);
+          }
+        } else {
+          mergedItemsMap.set(pid, incomingQty);
+        }
+      }
+
+      const requestedIds = Array.from(mergedItemsMap.keys());
+      const existingProducts = await this.prisma.product.findMany({
+        where: { id: { in: requestedIds } },
+        select: { id: true },
+      });
+
+      const foundIdSet = new Set(existingProducts.map((p) => p.id));
+      const missingIds = requestedIds.filter((id) => !foundIdSet.has(id));
+      if (missingIds.length > 0) {
+        throw new BadRequestException(
+          `Sản phẩm không tồn tại trong hệ thống: ${missingIds.join(', ')}`,
+        );
+      }
+    }
+
+    const itemsToCreate = Array.from(mergedItemsMap.entries()).map(
+      ([productId, quantity]) => ({
+        productId,
+        quantity,
+      }),
+    );
+
     const rfqCode = this.generateRfqCode();
 
     const rfq = await this.prisma.b2bRfq.create({
@@ -43,8 +105,19 @@ export class B2bRfqService {
         expectedVolume: dto.expectedVolume.trim(),
         productInterests: dto.productInterests ?? [],
         ...(dto.notes !== undefined && { notes: dto.notes.trim() }),
+        ...(itemsToCreate.length > 0 && {
+          items: {
+            create: itemsToCreate,
+          },
+        }),
       },
+      include: RFQ_ITEMS_INCLUDE,
     });
+
+    const rfqItems = rfq.items ?? [];
+    const productNames = rfqItems
+      .map((it) => it.product?.name)
+      .filter((name): name is string => Boolean(name));
 
     await this.n8nService.emit('b2b-rfq', {
       event: 'b2b-rfq',
@@ -58,6 +131,14 @@ export class B2bRfqService {
       businessType: rfq.businessType,
       expectedVolume: rfq.expectedVolume,
       productInterests: rfq.productInterests,
+      productNames,
+      items: rfqItems.map((it) => ({
+        productId: it.productId,
+        sku: it.product?.sku ?? null,
+        name: it.product?.name ?? null,
+        nameEn: it.product?.nameEn ?? null,
+        quantity: it.quantity,
+      })),
       notes: rfq.notes,
       status: rfq.status,
       createdAt: rfq.createdAt,
@@ -85,6 +166,7 @@ export class B2bRfqService {
           },
         ],
       },
+      include: RFQ_ITEMS_INCLUDE,
       orderBy: { createdAt: 'desc' },
     });
   }
@@ -101,6 +183,7 @@ export class B2bRfqService {
           mode: 'insensitive',
         },
       },
+      include: RFQ_ITEMS_INCLUDE,
     });
 
     if (!rfq) {
@@ -139,6 +222,7 @@ export class B2bRfqService {
     const updated = await this.prisma.b2bRfq.update({
       where: { id },
       data: { status: B2bRfqStatus.CANCELLED },
+      include: RFQ_ITEMS_INCLUDE,
     });
 
     this.realtimeService.emitB2bUpdated({
@@ -163,6 +247,7 @@ export class B2bRfqService {
     const [data, total] = await Promise.all([
       this.prisma.b2bRfq.findMany({
         where,
+        include: RFQ_ITEMS_INCLUDE,
         orderBy: { createdAt: 'desc' },
         skip,
         take: limit,
@@ -197,6 +282,7 @@ export class B2bRfqService {
           adminNote: dto.adminNote.trim(),
         }),
       },
+      include: RFQ_ITEMS_INCLUDE,
     });
 
     this.realtimeService.emitB2bUpdated({
