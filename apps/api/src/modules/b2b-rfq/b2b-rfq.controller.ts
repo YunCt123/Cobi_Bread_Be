@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -19,6 +21,7 @@ import { OptionalJwtAuthGuard } from '../../common/guards/optional-jwt-auth.guar
 import { RolesGuard } from '../../common/guards/roles.guard.js';
 import { B2bRfqService } from './b2b-rfq.service.js';
 import {
+  ApproveB2bRfqDto,
   CreateB2bRfqDto,
   QueryB2bRfqDto,
   TrackB2bRfqDto,
@@ -77,10 +80,11 @@ export class B2bRfqController {
 
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
   @ApiBearerAuth()
   @ApiOperation({
-    summary: 'Danh sách yêu cầu báo giá sỉ B2B (Chỉ Admin)',
+    summary:
+      'Danh sách yêu cầu báo giá sỉ B2B (ADMIN / BRANCH_MANAGER / STAFF)',
   })
   async findAll(@Query() query: QueryB2bRfqDto) {
     return this.b2bRfqService.findAll(query);
@@ -88,15 +92,32 @@ export class B2bRfqController {
 
   @Patch(':id/status')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
   @ApiBearerAuth()
   @ApiOperation({
-    summary: 'Cập nhật trạng thái & adminNote yêu cầu báo giá sỉ B2B (Chỉ Admin)',
+    summary:
+      'Cập nhật trạng thái & adminNote RFQ B2B (chuyển sang WON tự động cấp/nâng cấp tài khoản B2B và gửi mail qua n8n)',
   })
   async updateStatus(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateB2bRfqStatusDto,
   ) {
     return this.b2bRfqService.updateStatus(id, dto);
+  }
+
+  @Post(':id/approve')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Duyệt RFQ B2B (chuyển trạng thái WON, tự động tạo/nâng cấp tài khoản B2B kèm mật khẩu tạm 7 ngày và bắn webhook b2b-account-created)',
+  })
+  async approveRfq(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ApproveB2bRfqDto,
+  ) {
+    return this.b2bRfqService.approveRfq(id, dto);
   }
 }

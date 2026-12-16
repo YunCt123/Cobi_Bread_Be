@@ -59,11 +59,11 @@ export class InventoryController {
 
   @Get('batches')
   @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
-  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách lô hàng FEFO (hỗ trợ lọc branchId, productId, expiringWithinDays)',
+      'Danh sách lô hàng FEFO (hỗ trợ lọc branchId, productId, expiringWithinDays; STAFF/BRANCH_MANAGER chỉ xem chi nhánh mình)',
   })
   async findBatches(
     @Query() query: QueryBatchesDto,

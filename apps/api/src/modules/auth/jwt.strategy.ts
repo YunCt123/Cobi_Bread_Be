@@ -8,6 +8,7 @@ export interface JwtPayload {
   email: string;
   role: Role;
   branchId: string | null;
+  mustChangePassword?: boolean;
 }
 
 @Injectable()
@@ -29,6 +30,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       email: payload.email,
       role: payload.role,
       branchId: payload.branchId ?? null,
+      mustChangePassword: Boolean(payload.mustChangePassword),
     };
   }
 }

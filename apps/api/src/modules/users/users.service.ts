@@ -3,6 +3,7 @@ import {
   NotFoundException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { OrderStatus, Prisma, Role } from '@prisma/client';
 import bcrypt from 'bcrypt';
@@ -13,26 +14,51 @@ import {
   QueryUsersDto,
   UpdateProfileDto,
   UpdateUserBranchDto,
+  UpdateUserDto,
   UpdateUserStatusDto,
 } from './dto/user.dto.js';
+
+const BRANCH_REQUIRED_ROLES = new Set<Role>([Role.BRANCH_MANAGER, Role.STAFF]);
 
 @Injectable()
 export class UsersService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async findAll(query: QueryUsersDto) {
+  async findAll(
+    query: QueryUsersDto,
+    callerRole?: Role,
+    callerBranchId?: string | null,
+  ) {
     const { role, search, branchId, page = 1, limit = 20 } = query;
 
     const where: Prisma.UserWhereInput = {};
 
-    if (role) {
-      where.role = role;
-    }
+    if (callerRole === Role.BRANCH_MANAGER) {
+      if (!callerBranchId) {
+        throw new ForbiddenException('Quản lý chưa được gán vào chi nhánh nào');
+      }
+      if (branchId && branchId !== callerBranchId) {
+        throw new ForbiddenException(
+          'Quản lý chi nhánh chỉ có quyền xem nhân viên thuộc chi nhánh của mình',
+        );
+      }
+      if (role && role !== Role.STAFF) {
+        throw new ForbiddenException(
+          'Quản lý chi nhánh chỉ có quyền xem danh sách nhân viên (STAFF) thuộc chi nhánh mình',
+        );
+      }
+      where.branchId = callerBranchId;
+      where.role = Role.STAFF;
+    } else {
+      if (role) {
+        where.role = role;
+      }
 
-    if (branchId === 'UNASSIGNED') {
-      where.branchId = null;
-    } else if (branchId) {
-      where.branchId = branchId;
+      if (branchId === 'UNASSIGNED') {
+        where.branchId = null;
+      } else if (branchId) {
+        where.branchId = branchId;
+      }
     }
 
     if (search && search.trim() !== '') {
@@ -47,7 +73,9 @@ export class UsersService {
     const skip = (page - 1) * limit;
 
     const countWhere: Prisma.UserWhereInput = { ...where };
-    delete countWhere.role;
+    if (callerRole !== Role.BRANCH_MANAGER) {
+      delete countWhere.role;
+    }
     const [total, users, roleGroupRows] = await Promise.all([
       this.prisma.user.count({ where }),
       this.prisma.user.findMany({
@@ -113,6 +141,11 @@ export class UsersService {
         totalPages: Math.ceil(total / limit),
         roleCounts: {
           ALL: roleGroupRows.reduce((sum, g) => sum + g._count._all, 0),
+          [Role.ADMIN]: 0,
+          [Role.BRANCH_MANAGER]: 0,
+          [Role.STAFF]: 0,
+          [Role.B2B]: 0,
+          [Role.CUSTOMER]: 0,
           ...Object.fromEntries(
             roleGroupRows.map((g) => [g.role, g._count._all]),
           ),
@@ -126,9 +159,9 @@ export class UsersService {
     const targetRole = dto.role ?? Role.BRANCH_MANAGER;
     const normalizedBranchId = dto.branchId?.trim() || null;
 
-    if (targetRole === Role.BRANCH_MANAGER && !normalizedBranchId) {
+    if (BRANCH_REQUIRED_ROLES.has(targetRole) && !normalizedBranchId) {
       throw new BadRequestException(
-        'Tài khoản BRANCH_MANAGER bắt buộc phải được gán branchId',
+        `Tài khoản ${targetRole} bắt buộc phải được gán branchId`,
       );
     }
 
@@ -162,8 +195,9 @@ export class UsersService {
         fullName: dto.fullName.trim(),
         phone: dto.phone?.trim() || null,
         role: targetRole,
-        branchId:
-          targetRole === Role.BRANCH_MANAGER ? normalizedBranchId : null,
+        branchId: BRANCH_REQUIRED_ROLES.has(targetRole)
+          ? normalizedBranchId
+          : null,
         isActive: dto.isActive ?? true,
       },
       select: {
@@ -192,6 +226,70 @@ export class UsersService {
     return this.createUser({
       ...dto,
       role: Role.BRANCH_MANAGER,
+    });
+  }
+
+  async updateUser(id: string, dto: UpdateUserDto) {
+    const existing = await this.prisma.user.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException(`Không tìm thấy người dùng với ID: ${id}`);
+    }
+
+    const nextRole = dto.role ?? existing.role;
+    const nextBranchId =
+      dto.branchId !== undefined
+        ? dto.branchId?.trim() || null
+        : existing.branchId;
+
+    if (BRANCH_REQUIRED_ROLES.has(nextRole) && !nextBranchId) {
+      throw new BadRequestException(
+        `Tài khoản ${nextRole} bắt buộc phải được gán branchId`,
+      );
+    }
+
+    const effectiveBranchId = BRANCH_REQUIRED_ROLES.has(nextRole)
+      ? nextBranchId
+      : null;
+
+    if (effectiveBranchId) {
+      const branch = await this.prisma.branch.findUnique({
+        where: { id: effectiveBranchId },
+      });
+      if (!branch) {
+        throw new NotFoundException(
+          `Không tìm thấy chi nhánh với ID: ${effectiveBranchId}`,
+        );
+      }
+    }
+
+    return this.prisma.user.update({
+      where: { id },
+      data: {
+        ...(dto.fullName !== undefined && { fullName: dto.fullName.trim() }),
+        ...(dto.phone !== undefined && { phone: dto.phone?.trim() || null }),
+        ...(dto.isActive !== undefined && { isActive: dto.isActive }),
+        role: nextRole,
+        branchId: effectiveBranchId,
+      },
+      select: {
+        id: true,
+        email: true,
+        fullName: true,
+        phone: true,
+        isActive: true,
+        role: true,
+        branchId: true,
+        branch: {
+          select: {
+            id: true,
+            name: true,
+            nameEn: true,
+            city: true,
+            cityEn: true,
+          },
+        },
+        createdAt: true,
+      },
     });
   }
 

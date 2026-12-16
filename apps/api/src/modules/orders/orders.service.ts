@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import {
   BatchStatus,
+  DeliveryType,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -17,6 +18,7 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
+import { CreatePosOrderDto } from './dto/create-pos-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
@@ -104,13 +106,129 @@ export class OrdersService {
     }));
   }
 
+  /**
+   * Trừ tồn kho FEFO dùng chung cho cả đơn đặt online (`createOrder`) và đơn bán tại quầy POS (`createPosOrder`).
+   * Phải được gọi bên trong `prisma.$transaction`.
+   */
+  private async deductAvailableBatchesFefo(
+    tx: Prisma.TransactionClient,
+    branchId: string,
+    branchName: string,
+    items: Array<{ productId: string; quantity: number }>,
+    now: Date,
+  ) {
+    // Gộp số lượng nếu client gửi trùng productId
+    const itemQuantityMap = new Map<string, number>();
+    for (const item of items) {
+      const currentQty = itemQuantityMap.get(item.productId) || 0;
+      itemQuantityMap.set(item.productId, currentQty + item.quantity);
+    }
+
+    const orderItemsToCreate: Array<{
+      productId: string;
+      batchId: string;
+      quantity: number;
+      unitPrice: number;
+    }> = [];
+
+    const webhookItems: Array<{
+      productId: string;
+      name: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      storageType: StorageType;
+      remainingBranchStock: number;
+    }> = [];
+
+    for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
+      const product = await tx.product.findUnique({
+        where: { id: productId },
+      });
+
+      if (!product || !product.isActive) {
+        throw new NotFoundException(
+          `Sản phẩm với ID '${productId}' không tồn tại hoặc đã ngừng kinh doanh`,
+        );
+      }
+
+      const availableBatches = await tx.inventoryBatch.findMany({
+        where: {
+          branchId,
+          productId,
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: now },
+        },
+        orderBy: { expiresAt: 'asc' },
+      });
+
+      const availableQty = availableBatches.reduce(
+        (sum, b) => sum + b.quantity,
+        0,
+      );
+
+      if (requestedQuantity > availableQty) {
+        throw new BadRequestException(
+          `Sản phẩm '${product.name}' tại chi nhánh '${branchName}' không đủ tồn kho khả dụng (Yêu cầu: ${requestedQuantity}, Tối đa còn lại: ${availableQty})`,
+        );
+      }
+
+      let remainingToDeduct = requestedQuantity;
+      for (const batch of availableBatches) {
+        if (remainingToDeduct <= 0) break;
+        const deductAmount = Math.min(batch.quantity, remainingToDeduct);
+
+        await tx.inventoryBatch.update({
+          where: { id: batch.id },
+          data: { quantity: { decrement: deductAmount } },
+        });
+
+        orderItemsToCreate.push({
+          productId,
+          batchId: batch.id,
+          quantity: deductAmount,
+          unitPrice: product.price,
+        });
+
+        remainingToDeduct -= deductAmount;
+      }
+
+      if (product.quantity > 0) {
+        await tx.product.update({
+          where: { id: product.id },
+          data: {
+            quantity: Math.max(0, product.quantity - requestedQuantity),
+          },
+        });
+      }
+
+      webhookItems.push({
+        productId,
+        name: product.name,
+        quantity: requestedQuantity,
+        unitPrice: product.price,
+        lineTotal: requestedQuantity * product.price,
+        storageType: product.storageType,
+        remainingBranchStock: availableQty - requestedQuantity,
+      });
+    }
+
+    const subtotal = orderItemsToCreate.reduce(
+      (sum, it) => sum + it.quantity * it.unitPrice,
+      0,
+    );
+
+    return { orderItemsToCreate, webhookItems, subtotal };
+  }
+
   async createOrder(dto: CreateOrderDto, userId?: string | null) {
     const normalizedBranchId = dto.branchId?.trim();
     if (!normalizedBranchId) {
       throw new BadRequestException('branchId là bắt buộc khi đặt hàng');
     }
 
-    const webhookItems: Array<{
+    let webhookItems: Array<{
       productId: string;
       name: string;
       quantity: number;
@@ -137,99 +255,19 @@ export class OrdersService {
         );
       }
 
-      // 2. Gộp số lượng nếu client gửi trùng productId
-      const itemQuantityMap = new Map<string, number>();
-      for (const item of dto.items) {
-        const currentQty = itemQuantityMap.get(item.productId) || 0;
-        itemQuantityMap.set(item.productId, currentQty + item.quantity);
-      }
-
-      const orderItemsToCreate: Array<{
-        productId: string;
-        batchId: string;
-        quantity: number;
-        unitPrice: number;
-      }> = [];
-
-      // 3. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
-      for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
-        const product = await tx.product.findUnique({
-          where: { id: productId },
-        });
-
-        if (!product || !product.isActive) {
-          throw new NotFoundException(
-            `Sản phẩm với ID '${productId}' không tồn tại hoặc đã ngừng kinh doanh`,
-          );
-        }
-
-        const availableBatches = await tx.inventoryBatch.findMany({
-          where: {
-            branchId: normalizedBranchId,
-            productId,
-            status: BatchStatus.AVAILABLE,
-            quantity: { gt: 0 },
-            expiresAt: { gt: now },
-          },
-          orderBy: { expiresAt: 'asc' },
-        });
-
-        const availableQty = availableBatches.reduce(
-          (sum, b) => sum + b.quantity,
-          0,
-        );
-
-        if (requestedQuantity > availableQty) {
-          throw new BadRequestException(
-            `Sản phẩm '${product.name}' tại chi nhánh '${branch.name}' không đủ tồn kho khả dụng (Yêu cầu: ${requestedQuantity}, Tối đa còn lại: ${availableQty})`,
-          );
-        }
-
-        let remainingToDeduct = requestedQuantity;
-        for (const batch of availableBatches) {
-          if (remainingToDeduct <= 0) break;
-          const deductAmount = Math.min(batch.quantity, remainingToDeduct);
-
-          await tx.inventoryBatch.update({
-            where: { id: batch.id },
-            data: { quantity: { decrement: deductAmount } },
-          });
-
-          orderItemsToCreate.push({
-            productId,
-            batchId: batch.id,
-            quantity: deductAmount,
-            unitPrice: product.price,
-          });
-
-          remainingToDeduct -= deductAmount;
-        }
-
-        if (product.quantity > 0) {
-          await tx.product.update({
-            where: { id: product.id },
-            data: {
-              quantity: Math.max(0, product.quantity - requestedQuantity),
-            },
-          });
-        }
-
-        webhookItems.push({
-          productId,
-          name: product.name,
-          quantity: requestedQuantity,
-          unitPrice: product.price,
-          lineTotal: requestedQuantity * product.price,
-          storageType: product.storageType,
-          remainingBranchStock: availableQty - requestedQuantity,
-        });
-      }
-
-      // 4. Tính subtotal, discountAmount, shippingFee và totalAmount
-      subtotal = orderItemsToCreate.reduce(
-        (sum, it) => sum + it.quantity * it.unitPrice,
-        0,
+      // 2. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
+      const fefoResult = await this.deductAvailableBatchesFefo(
+        tx,
+        normalizedBranchId,
+        branch.name,
+        dto.items,
+        now,
       );
+      const orderItemsToCreate = fefoResult.orderItemsToCreate;
+      webhookItems = fefoResult.webhookItems;
+      subtotal = fefoResult.subtotal;
+
+      // 3. Tính discountAmount, shippingFee và totalAmount
       discountAmount = Math.min(
         Math.max(0, dto.discountAmount ?? 0),
         subtotal,
@@ -379,6 +417,151 @@ export class OrdersService {
     return createdOrder;
   }
 
+  /**
+   * Tạo đơn bán hàng tại quầy (POS) cho nhân viên chi nhánh (STAFF):
+   * - Gắn cứng branchId của nhân viên và ghi nhận staffId người bán.
+   * - Tái dùng logic trừ tồn kho FEFO (`deductAvailableBatchesFefo`) trong transaction.
+   * - Hoàn tất ngay (status = DELIVERED, paymentStatus = PAID, deliveryType = PICKUP, shippingFee = 0).
+   */
+  async createPosOrder(
+    dto: CreatePosOrderDto,
+    staffUserId: string,
+    staffBranchId?: string | null,
+  ) {
+    if (!staffBranchId) {
+      throw new ForbiddenException('Nhân viên chưa được gán vào chi nhánh nào');
+    }
+
+    if (dto.branchId && dto.branchId.trim() !== staffBranchId) {
+      throw new ForbiddenException(
+        'Nhân viên chỉ có quyền tạo đơn bán tại quầy cho chi nhánh của mình',
+      );
+    }
+
+    let deductedProductIds: string[] = [];
+
+    const createdOrder = await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+
+      const branch = await tx.branch.findUnique({
+        where: { id: staffBranchId },
+      });
+      if (!branch || !branch.isActive) {
+        throw new NotFoundException(
+          `Chi nhánh với ID '${staffBranchId}' không tồn tại hoặc đang ngừng hoạt động`,
+        );
+      }
+
+      const fefoResult = await this.deductAvailableBatchesFefo(
+        tx,
+        staffBranchId,
+        branch.name,
+        dto.items,
+        now,
+      );
+      deductedProductIds = fefoResult.webhookItems.map((it) => it.productId);
+
+      const subtotal = fefoResult.subtotal;
+      const discountAmount = Math.min(
+        Math.max(0, dto.discountAmount ?? 0),
+        subtotal,
+      );
+      const shippingFee = calculateShippingFee(DeliveryType.PICKUP);
+      const totalAmount = calculateOrderTotalAmount(
+        subtotal,
+        discountAmount,
+        shippingFee,
+      );
+
+      const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
+      const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+      const orderCode = `POS-${dateStr}-${randomSuffix}`;
+
+      return tx.order.create({
+        data: {
+          orderCode,
+          userId: null,
+          staffId: staffUserId,
+          branchId: staffBranchId,
+          status: OrderStatus.DELIVERED,
+          paymentMethod: dto.paymentMethod ?? PaymentMethod.CASH,
+          paymentStatus: PaymentStatus.PAID,
+          paidAt: now,
+          deliveryType: DeliveryType.PICKUP,
+          customerEmail: null,
+          discountAmount,
+          shippingFee,
+          totalAmount,
+          shippingAddress: {
+            type: 'POS',
+            recipientName: dto.customerName?.trim() || 'Khách mua tại quầy',
+            phone: dto.customerPhone?.trim() || '',
+            address: branch.address,
+          },
+          note: dto.note?.trim() ?? null,
+          items: {
+            create: fefoResult.orderItemsToCreate,
+          },
+        },
+        include: {
+          items: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  nameEn: true,
+                  sku: true,
+                  price: true,
+                  storageType: true,
+                },
+              },
+              batch: {
+                select: {
+                  id: true,
+                  batchCode: true,
+                  expiresAt: true,
+                },
+              },
+            },
+          },
+          branch: {
+            select: {
+              id: true,
+              name: true,
+              nameEn: true,
+              region: true,
+              address: true,
+              city: true,
+            },
+          },
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
+        },
+      });
+    });
+
+    this.realtimeService.emitOrderCreated({
+      orderId: createdOrder.id,
+      orderCode: createdOrder.orderCode,
+      branchId: createdOrder.branchId,
+      userId: null,
+    });
+
+    this.realtimeService.emitInventoryUpdated({
+      branchId: staffBranchId,
+      productIds: deductedProductIds,
+      action: 'pos_order_created',
+    });
+
+    return this.enrichOrderSummary(createdOrder);
+  }
+
   async getMyOrders(userId: string) {
     return this.prisma.order.findMany({
       where: { userId },
@@ -465,11 +648,24 @@ export class OrdersService {
   ) {
     const baseWhere: Prisma.OrderWhereInput = {};
 
-    if (userRole === Role.BRANCH_MANAGER) {
+    if (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) {
       if (!userBranchId) {
-        throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
+        throw new ForbiddenException(
+          userRole === Role.STAFF
+            ? 'Nhân viên chưa được gán chi nhánh'
+            : 'Quản lý chưa được gán chi nhánh',
+        );
       }
-      // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý
+      if (
+        userRole === Role.STAFF &&
+        query.branchId &&
+        query.branchId !== userBranchId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
+        );
+      }
+      // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý / nhân viên
       baseWhere.branchId = userBranchId;
     } else if (query.unassignedOnly) {
       baseWhere.branchId = null;
@@ -645,11 +841,14 @@ export class OrdersService {
       throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${id}`);
     }
 
-    if (userRole === Role.CUSTOMER && order.userId !== userId) {
+    if (
+      (userRole === Role.CUSTOMER || userRole === Role.B2B) &&
+      order.userId !== userId
+    ) {
       throw new ForbiddenException('Không có quyền xem đơn hàng này');
     }
 
-    if (userRole === Role.BRANCH_MANAGER) {
+    if (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) {
       if (!userBranchId || order.branchId !== userBranchId) {
         throw new ForbiddenException(
           'Bạn chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
@@ -657,7 +856,11 @@ export class OrdersService {
       }
     }
 
-    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+    if (
+      userRole === Role.ADMIN ||
+      userRole === Role.BRANCH_MANAGER ||
+      userRole === Role.STAFF
+    ) {
       const [enrichedStock] = await this.attachCurrentBranchRemainingQty([
         order,
       ]);
@@ -835,7 +1038,7 @@ export class OrdersService {
     }
 
     // Kiểm tra quyền hạn
-    if (userRole === Role.CUSTOMER) {
+    if (userRole === Role.CUSTOMER || userRole === Role.B2B) {
       if (order.userId !== userId) {
         throw new ForbiddenException(
           'Bạn không có quyền thao tác trên đơn hàng này',
@@ -849,6 +1052,10 @@ export class OrdersService {
           `Chỉ có thể hủy đơn khi đang ở trạng thái PENDING (Trạng thái hiện tại: ${order.status})`,
         );
       }
+    } else if (userRole === Role.STAFF) {
+      throw new ForbiddenException(
+        'Nhân viên chi nhánh không có quyền thay đổi trạng thái đơn hàng',
+      );
     } else if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán chi nhánh');

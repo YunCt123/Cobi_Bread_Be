@@ -78,7 +78,11 @@ export class RealtimeGateway
         if (payload.role === Role.ADMIN) {
           await client.join('admin');
         }
-        if (payload.role === Role.BRANCH_MANAGER && payload.branchId) {
+        if (
+          (payload.role === Role.BRANCH_MANAGER ||
+            payload.role === Role.STAFF) &&
+          payload.branchId
+        ) {
           await client.join(`branch:${payload.branchId}`);
         }
 
@@ -113,11 +117,17 @@ export class RealtimeGateway
     }
 
     const targetRoom = `branch:${branchId}`;
+    const userRole = client.data?.user?.role;
+    const userBranchId = client.data?.user?.branchId;
+    const isBranchBoundRole =
+      userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF;
+
+    if (isBranchBoundRole && userBranchId && branchId !== userBranchId) {
+      return { ok: false, error: 'Forbidden: cannot subscribe to another branch' };
+    }
+
     const managerBranchRoom =
-      client.data?.user?.role === Role.BRANCH_MANAGER &&
-      client.data?.user?.branchId
-        ? `branch:${client.data.user.branchId}`
-        : null;
+      isBranchBoundRole && userBranchId ? `branch:${userBranchId}` : null;
 
     for (const room of client.rooms) {
       if (

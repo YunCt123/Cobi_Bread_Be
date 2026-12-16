@@ -1,5 +1,6 @@
 import {
   Injectable,
+  BadRequestException,
   ConflictException,
   UnauthorizedException,
   ForbiddenException,
@@ -9,7 +10,7 @@ import { JwtService } from '@nestjs/jwt';
 import { Role } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service.js';
-import { RegisterDto, LoginDto } from './dto/auth.dto.js';
+import { ChangePasswordDto, RegisterDto, LoginDto } from './dto/auth.dto.js';
 import type { JwtPayload } from './jwt.strategy.js';
 
 @Injectable()
@@ -47,6 +48,8 @@ export class AuthService {
         fullName: true,
         phone: true,
         isActive: true,
+        mustChangePassword: true,
+        tempPasswordExpiresAt: true,
         addresses: true,
         role: true,
         branchId: true,
@@ -96,11 +99,22 @@ export class AuthService {
       );
     }
 
+    if (
+      user.mustChangePassword &&
+      user.tempPasswordExpiresAt &&
+      user.tempPasswordExpiresAt.getTime() <= Date.now()
+    ) {
+      throw new UnauthorizedException(
+        'Mật khẩu tạm đã hết hạn (quá 7 ngày). Vui lòng liên hệ Cobi Bread để được cấp lại.',
+      );
+    }
+
     const payload: JwtPayload = {
       sub: user.id,
       email: user.email,
       role: user.role,
       branchId: user.branchId,
+      mustChangePassword: Boolean(user.mustChangePassword),
     };
 
     const accessToken = await this.jwtService.signAsync(payload);
@@ -110,7 +124,106 @@ export class AuthService {
 
     return {
       accessToken,
+      mustChangePassword: Boolean(user.mustChangePassword),
       user: userWithoutPassword,
+    };
+  }
+
+  async changePassword(userId: string, dto: ChangePasswordDto) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        branch: {
+          select: {
+            id: true,
+            name: true,
+            nameEn: true,
+            city: true,
+            cityEn: true,
+          },
+        },
+      },
+    });
+
+    if (!user) {
+      throw new NotFoundException('Người dùng không tồn tại');
+    }
+
+    if (user.isActive === false) {
+      throw new ForbiddenException(
+        'Tài khoản của bạn đã bị khóa. Vui lòng liên hệ quản trị viên.',
+      );
+    }
+
+    if (
+      user.mustChangePassword &&
+      user.tempPasswordExpiresAt &&
+      user.tempPasswordExpiresAt.getTime() <= Date.now()
+    ) {
+      throw new UnauthorizedException(
+        'Mật khẩu tạm đã hết hạn (quá 7 ngày). Vui lòng liên hệ Cobi Bread để được cấp lại.',
+      );
+    }
+
+    const isCurrentValid = await bcrypt.compare(
+      dto.currentPassword,
+      user.passwordHash,
+    );
+    if (!isCurrentValid) {
+      throw new UnauthorizedException('Mật khẩu hiện tại không chính xác');
+    }
+
+    if (dto.newPassword === dto.currentPassword) {
+      throw new BadRequestException(
+        'Mật khẩu mới phải khác mật khẩu hiện tại',
+      );
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const newPasswordHash = await bcrypt.hash(dto.newPassword, salt);
+
+    const updated = await this.prisma.user.update({
+      where: { id: userId },
+      data: {
+        passwordHash: newPasswordHash,
+        mustChangePassword: false,
+        tempPasswordExpiresAt: null,
+      },
+      include: {
+        branch: {
+          select: {
+            id: true,
+            name: true,
+            nameEn: true,
+            city: true,
+            cityEn: true,
+          },
+        },
+      },
+    });
+
+    const payload: JwtPayload = {
+      sub: updated.id,
+      email: updated.email,
+      role: updated.role,
+      branchId: updated.branchId,
+      mustChangePassword: false,
+    };
+
+    const accessToken = await this.jwtService.signAsync(payload);
+    const { passwordHash: _, ...userWithoutPassword } = updated;
+
+    return {
+      message: 'Đổi mật khẩu thành công',
+      accessToken,
+      mustChangePassword: false,
+      user: userWithoutPassword,
+    };
+  }
+
+  logout() {
+    return {
+      message: 'Đăng xuất thành công',
     };
   }
 
@@ -123,6 +236,8 @@ export class AuthService {
         fullName: true,
         phone: true,
         isActive: true,
+        mustChangePassword: true,
+        tempPasswordExpiresAt: true,
         addresses: true,
         role: true,
         branchId: true,

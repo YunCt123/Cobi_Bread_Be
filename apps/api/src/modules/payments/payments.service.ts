@@ -130,14 +130,17 @@ export class PaymentsService {
       throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${orderId}`);
     }
 
-    if (userRole === Role.CUSTOMER && order.userId !== userId) {
+    if (
+      (userRole === Role.CUSTOMER || userRole === Role.B2B) &&
+      order.userId !== userId
+    ) {
       throw new ForbiddenException(
         'Bạn không có quyền xem thông tin thanh toán của đơn hàng này',
       );
     }
 
     if (
-      userRole === Role.BRANCH_MANAGER &&
+      (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) &&
       (!userBranchId || order.branchId !== userBranchId)
     ) {
       throw new ForbiddenException(

@@ -1,18 +1,78 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { B2bRfqStatus, Prisma } from '@prisma/client';
+import crypto from 'node:crypto';
+import bcrypt from 'bcrypt';
+import { B2bRfqStatus, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import {
+  ApproveB2bRfqDto,
   CreateB2bRfqDto,
   QueryB2bRfqDto,
   UpdateB2bRfqStatusDto,
 } from './dto/b2b-rfq.dto.js';
+
+const TEMP_PASSWORD_VALID_DAYS = 7;
+const TEMP_PASSWORD_TTL_MS = TEMP_PASSWORD_VALID_DAYS * 24 * 60 * 60 * 1000;
+
+function formatVietnamDateTime(date: Date): string {
+  return new Intl.DateTimeFormat('vi-VN', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(date);
+}
+
+/**
+ * Sinh mật khẩu tạm ngẫu nhiên mạnh (14 ký tự, bảo đảm có chữ hoa, chữ thường, chữ số và ký tự đặc biệt).
+ * Dùng `crypto.randomInt` an toàn mật mã; KHÔNG BAO GIỜ ghi log hay trả mật khẩu trong response API.
+ */
+function generateStrongTempPassword(length = 14): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const lower = 'abcdefghijkmnopqrstuvwxyz';
+  const digits = '23456789';
+  const special = '!@#$%&*';
+  const all = upper + lower + digits + special;
+
+  const chars = [
+    upper[crypto.randomInt(upper.length)],
+    lower[crypto.randomInt(lower.length)],
+    digits[crypto.randomInt(digits.length)],
+    special[crypto.randomInt(special.length)],
+  ];
+
+  while (chars.length < length) {
+    chars.push(all[crypto.randomInt(all.length)]);
+  }
+
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+
+  return chars.join('');
+}
+
+export interface B2bAccountProvisioningSummary {
+  provisioned: boolean;
+  action: 'CREATED' | 'UPGRADED_FROM_CUSTOMER' | 'ALREADY_PROVISIONED';
+  userId: string | null;
+  email: string;
+  expiresAt: string | null;
+}
 
 const RFQ_ITEMS_INCLUDE = {
   items: {
@@ -303,12 +363,160 @@ export class B2bRfqService {
     };
   }
 
+  private async provisionB2bAccountForRfq(rfq: {
+    id: string;
+    rfqCode: string;
+    userId: string | null;
+    companyName: string;
+    contactName: string;
+    email: string;
+    phone: string;
+    provisionedAt: Date | null;
+  }): Promise<B2bAccountProvisioningSummary> {
+    const normalizedEmail = rfq.email.trim().toLowerCase();
+
+    if (rfq.provisionedAt) {
+      return {
+        provisioned: false,
+        action: 'ALREADY_PROVISIONED',
+        userId: rfq.userId,
+        email: normalizedEmail,
+        expiresAt: null,
+      };
+    }
+
+    const now = new Date();
+    const existingUser = await this.prisma.user.findUnique({
+      where: { email: normalizedEmail },
+    });
+
+    if (existingUser) {
+      if (
+        existingUser.role === Role.ADMIN ||
+        existingUser.role === Role.BRANCH_MANAGER ||
+        existingUser.role === Role.STAFF
+      ) {
+        throw new ConflictException(
+          `Email '${normalizedEmail}' đang thuộc tài khoản nhân sự nội bộ (${existingUser.role}), không thể chuyển thành tài khoản B2B`,
+        );
+      }
+
+      if (existingUser.role === Role.B2B) {
+        await this.prisma.b2bRfq.update({
+          where: { id: rfq.id },
+          data: {
+            userId: existingUser.id,
+            provisionedAt: now,
+          },
+        });
+
+        return {
+          provisioned: false,
+          action: 'ALREADY_PROVISIONED',
+          userId: existingUser.id,
+          email: existingUser.email,
+          expiresAt: existingUser.tempPasswordExpiresAt?.toISOString() ?? null,
+        };
+      }
+    }
+
+    const tempPassword = generateStrongTempPassword(14);
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(tempPassword, salt);
+    const expiresAt = new Date(now.getTime() + TEMP_PASSWORD_TTL_MS);
+
+    let provisionedUserId: string;
+    let upgradedFromCustomer = false;
+
+    if (existingUser && existingUser.role === Role.CUSTOMER) {
+      upgradedFromCustomer = true;
+      const upgraded = await this.prisma.user.update({
+        where: { id: existingUser.id },
+        data: {
+          role: Role.B2B,
+          passwordHash,
+          mustChangePassword: true,
+          tempPasswordExpiresAt: expiresAt,
+          isActive: true,
+          ...(existingUser.phone ? {} : { phone: rfq.phone.trim() }),
+        },
+        select: { id: true, email: true },
+      });
+      provisionedUserId = upgraded.id;
+    } else {
+      const created = await this.prisma.user.create({
+        data: {
+          email: normalizedEmail,
+          passwordHash,
+          fullName: rfq.contactName.trim(),
+          phone: rfq.phone.trim(),
+          role: Role.B2B,
+          isActive: true,
+          mustChangePassword: true,
+          tempPasswordExpiresAt: expiresAt,
+        },
+        select: { id: true, email: true },
+      });
+      provisionedUserId = created.id;
+    }
+
+    await this.prisma.b2bRfq.update({
+      where: { id: rfq.id },
+      data: {
+        userId: provisionedUserId,
+        provisionedAt: now,
+      },
+    });
+
+    const frontendOrigin =
+      process.env.FRONTEND_URL?.split(',')[0]?.trim().replace(/\/+$/, '') ||
+      'http://localhost:3000';
+    const loginUrl = `${frontendOrigin}/login`;
+
+    await this.n8nService.emit('b2b-account-created', {
+      event: 'b2b-account-created',
+      rfqId: rfq.id,
+      rfqCode: rfq.rfqCode,
+      email: normalizedEmail,
+      companyName: rfq.companyName,
+      contactName: rfq.contactName,
+      tempPassword,
+      loginUrl,
+      expiresAt: expiresAt.toISOString(),
+      expiresAtFormatted: formatVietnamDateTime(expiresAt),
+      validDays: TEMP_PASSWORD_VALID_DAYS,
+      upgradedFromCustomer,
+    });
+
+    return {
+      provisioned: true,
+      action: upgradedFromCustomer ? 'UPGRADED_FROM_CUSTOMER' : 'CREATED',
+      userId: provisionedUserId,
+      email: normalizedEmail,
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
   async updateStatus(id: string, dto: UpdateB2bRfqStatusDto) {
     const existing = await this.prisma.b2bRfq.findUnique({ where: { id } });
     if (!existing) {
       throw new NotFoundException(
         `Không tìm thấy yêu cầu báo giá với ID: ${id}`,
       );
+    }
+
+    let b2bAccountProvisioning: B2bAccountProvisioningSummary | undefined;
+    if (dto.status === B2bRfqStatus.WON) {
+      b2bAccountProvisioning = await this.provisionB2bAccountForRfq({
+        id: existing.id,
+        rfqCode: existing.rfqCode,
+        userId: existing.userId ?? null,
+        companyName: existing.companyName,
+        contactName: existing.contactName,
+        email: existing.email,
+        phone: existing.phone,
+        provisionedAt: existing.provisionedAt ?? null,
+      });
     }
 
     const updated = await this.prisma.b2bRfq.update({
@@ -329,6 +537,20 @@ export class B2bRfqService {
       userId: updated.userId ?? null,
     });
 
+    if (b2bAccountProvisioning) {
+      return {
+        ...updated,
+        b2bAccountProvisioning,
+      };
+    }
+
     return updated;
+  }
+
+  async approveRfq(id: string, dto: ApproveB2bRfqDto = {}) {
+    return this.updateStatus(id, {
+      status: B2bRfqStatus.WON,
+      ...(dto.adminNote !== undefined && { adminNote: dto.adminNote }),
+    });
   }
 }

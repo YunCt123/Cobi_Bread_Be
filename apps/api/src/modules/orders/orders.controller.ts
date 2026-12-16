@@ -1,5 +1,6 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   Post,
   Patch,
@@ -52,12 +53,18 @@ export class OrdersController {
       authHeader.startsWith('Bearer ')
     ) {
       const token = authHeader.substring(7);
+      let decoded: any = null;
       try {
-        const decoded: any = this.jwtService.decode(token);
-        userId = decoded?.sub ?? decoded?.userId ?? null;
+        decoded = this.jwtService.decode(token);
       } catch {
-        userId = null;
+        decoded = null;
       }
+      if (decoded?.mustChangePassword) {
+        throw new ForbiddenException(
+          'Tài khoản đang sử dụng mật khẩu tạm, vui lòng đổi mật khẩu trước khi tiếp tục sử dụng hệ thống',
+        );
+      }
+      userId = decoded?.sub ?? decoded?.userId ?? null;
     }
 
     return this.ordersService.createOrder(dto, userId);
@@ -73,11 +80,11 @@ export class OrdersController {
 
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER chỉ xem đơn thuộc đúng chi nhánh mình, kèm currentBranchRemainingQty)',
+      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER / STAFF chỉ xem đơn thuộc đúng chi nhánh mình, kèm currentBranchRemainingQty)',
   })
   async findAll(
     @Query() query: QueryOrdersDto,
@@ -140,11 +147,11 @@ export class OrdersController {
 
   @Get(':id/packing-slip')
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Dữ liệu chuẩn hóa cho in phiếu soạn bánh (ADMIN / BRANCH_MANAGER đúng chi nhánh)',
+      'Dữ liệu chuẩn hóa cho in phiếu soạn bánh (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
   })
   async getPackingSlip(
     @Param('id') id: string,

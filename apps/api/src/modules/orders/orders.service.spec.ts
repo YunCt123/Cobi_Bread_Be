@@ -739,4 +739,141 @@ describe('OrdersService', () => {
       }),
     );
   });
+
+  it('STAFF of branch A should be blocked from viewing branch B orders and from updateStatus; B2B should have CUSTOMER-level ownership checks', async () => {
+    await expect(
+      service.findAll({ branchId: 'branch-b' }, Role.STAFF, 'branch-a'),
+    ).rejects.toThrow(ForbiddenException);
+
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-b',
+      branchId: 'branch-b',
+      userId: 'cust-1',
+      items: [],
+    });
+    await expect(
+      service.findOne('order-b', Role.STAFF, 'staff-a', 'branch-a'),
+    ).rejects.toThrow(ForbiddenException);
+
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-a',
+      branchId: 'branch-a',
+      userId: 'cust-1',
+      status: OrderStatus.PENDING,
+      items: [],
+    });
+    await expect(
+      service.updateStatus(
+        'order-a',
+        { status: OrderStatus.CONFIRMED },
+        Role.STAFF,
+        'staff-a',
+        'branch-a',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // B2B trying to view another user's order -> 403
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-other-user',
+      branchId: 'branch-a',
+      userId: 'cust-2',
+      items: [],
+    });
+    await expect(
+      service.findOne('order-other-user', Role.B2B, 'b2b-1', null),
+    ).rejects.toThrow(ForbiddenException);
+
+    // B2B trying to confirm own order -> 403 (only CANCELLED allowed like CUSTOMER)
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'order-b2b',
+      branchId: 'branch-a',
+      userId: 'b2b-1',
+      status: OrderStatus.PENDING,
+      items: [],
+    });
+    await expect(
+      service.updateStatus(
+        'order-b2b',
+        { status: OrderStatus.CONFIRMED },
+        Role.B2B,
+        'b2b-1',
+        null,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('createPosOrder (Phase 2) should deduct FEFO batches, set DELIVERED/PAID/staffId, and block cross-branch POS', async () => {
+    await expect(
+      service.createPosOrder(
+        {
+          branchId: 'branch-b',
+          items: [{ productId: 'prod-1', quantity: 1 }],
+        },
+        'staff-a',
+        'branch-a',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    txMock.branch.findUnique.mockResolvedValueOnce({
+      id: 'branch-a',
+      name: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+      address: '69 Hoàng Văn Thái, Q7',
+      isActive: true,
+    });
+    txMock.product.findUnique.mockResolvedValueOnce({
+      id: 'prod-1',
+      name: 'Bánh Mì Kem Tươi',
+      price: 30000,
+      quantity: 20,
+      isActive: true,
+      storageType: StorageType.FRESH,
+    });
+    txMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { id: 'batch-1', quantity: 2, status: BatchStatus.AVAILABLE },
+      { id: 'batch-2', quantity: 5, status: BatchStatus.AVAILABLE },
+    ]);
+    txMock.inventoryBatch.update.mockResolvedValue({});
+    txMock.product.update.mockResolvedValue({});
+    txMock.order.create.mockImplementationOnce(async ({ data }) => ({
+      id: 'pos-order-1',
+      createdAt: new Date('2026-12-16T08:00:00.000Z'),
+      ...data,
+      items: data.items.create,
+      branch: { id: 'branch-a', name: 'Cobi Bread Tower' },
+      staff: { id: 'staff-a', fullName: 'Nhân viên A', email: 'staff@cobibread.com' },
+    }));
+
+    const posOrder = await service.createPosOrder(
+      {
+        items: [{ productId: 'prod-1', quantity: 4 }],
+        paymentMethod: PaymentMethod.CASH,
+        discountAmount: 10000,
+        customerName: 'Khách tại quầy',
+      },
+      'staff-a',
+      'branch-a',
+    );
+
+    expect(txMock.inventoryBatch.update).toHaveBeenNthCalledWith(1, {
+      where: { id: 'batch-1' },
+      data: { quantity: { decrement: 2 } },
+    });
+    expect(txMock.inventoryBatch.update).toHaveBeenNthCalledWith(2, {
+      where: { id: 'batch-2' },
+      data: { quantity: { decrement: 2 } },
+    });
+    expect(posOrder.staffId).toBe('staff-a');
+    expect(posOrder.branchId).toBe('branch-a');
+    expect(posOrder.status).toBe(OrderStatus.DELIVERED);
+    expect(posOrder.paymentStatus).toBe(PaymentStatus.PAID);
+    expect(posOrder.paymentMethod).toBe(PaymentMethod.CASH);
+    expect(posOrder.shippingFee).toBe(0);
+    expect(posOrder.totalAmount).toBe(110000);
+    expect(realtimeMock.emitInventoryUpdated).toHaveBeenCalledWith({
+      branchId: 'branch-a',
+      productIds: ['prod-1'],
+      action: 'pos_order_created',
+    });
+  });
 });

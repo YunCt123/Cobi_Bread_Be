@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { OrderStatus, Role } from '@prisma/client';
@@ -195,5 +196,88 @@ describe('UsersService', () => {
       phone: '0909000111',
     });
     expect(updated.fullName).toBe('Khách hàng VIP');
+  });
+
+  it('createUser & updateUser should require branchId for STAFF and roleCounts should include all 5 roles', async () => {
+    await expect(
+      service.createUser({
+        email: 'staff@cobibread.com',
+        fullName: 'Nhân viên A',
+        role: Role.STAFF,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    prismaMock.user.findUnique.mockResolvedValueOnce(null);
+    prismaMock.branch.findUnique.mockResolvedValueOnce({ id: 'branch-a' });
+    prismaMock.user.create.mockResolvedValueOnce({
+      id: 'staff-1',
+      email: 'staff@cobibread.com',
+      fullName: 'Nhân viên A',
+      role: Role.STAFF,
+      branchId: 'branch-a',
+      isActive: true,
+    });
+
+    const created = await service.createUser({
+      email: 'staff@cobibread.com',
+      fullName: 'Nhân viên A',
+      role: Role.STAFF,
+      branchId: 'branch-a',
+    });
+    expect(created.role).toBe(Role.STAFF);
+    expect(created.branchId).toBe('branch-a');
+
+    // updateUser clearing branchId for STAFF -> 400
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'staff-1',
+      role: Role.STAFF,
+      branchId: 'branch-a',
+    });
+    await expect(
+      service.updateUser('staff-1', { branchId: null }),
+    ).rejects.toThrow(BadRequestException);
+
+    // roleCounts includes STAFF and B2B even when 0
+    prismaMock.user.count.mockResolvedValueOnce(2);
+    prismaMock.user.findMany.mockResolvedValueOnce([]);
+    prismaMock.user.groupBy.mockResolvedValueOnce([
+      { role: Role.STAFF, _count: { _all: 1 } },
+      { role: Role.B2B, _count: { _all: 1 } },
+    ]);
+    const list = await service.findAll({ role: Role.B2B }, Role.ADMIN, null);
+    expect(list.meta.roleCounts).toEqual({
+      ALL: 2,
+      ADMIN: 0,
+      BRANCH_MANAGER: 0,
+      STAFF: 1,
+      B2B: 1,
+      CUSTOMER: 0,
+    });
+  });
+
+  it('findAll for BRANCH_MANAGER should only return STAFF of own branch and forbid other branches/roles', async () => {
+    prismaMock.user.count.mockResolvedValueOnce(1);
+    prismaMock.user.findMany.mockResolvedValueOnce([]);
+    prismaMock.user.groupBy.mockResolvedValueOnce([
+      { role: Role.STAFF, _count: { _all: 1 } },
+    ]);
+
+    await service.findAll({}, Role.BRANCH_MANAGER, 'branch-a');
+    expect(prismaMock.user.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          role: Role.STAFF,
+        }),
+      }),
+    );
+
+    await expect(
+      service.findAll({ branchId: 'branch-b' }, Role.BRANCH_MANAGER, 'branch-a'),
+    ).rejects.toThrow(ForbiddenException);
+
+    await expect(
+      service.findAll({ role: Role.ADMIN }, Role.BRANCH_MANAGER, 'branch-a'),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

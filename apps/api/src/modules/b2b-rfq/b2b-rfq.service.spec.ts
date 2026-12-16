@@ -1,10 +1,12 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
   ValidationPipe,
 } from '@nestjs/common';
-import { B2bRfqStatus, BusinessType } from '@prisma/client';
+import { B2bRfqStatus, BusinessType, Role } from '@prisma/client';
+import bcrypt from 'bcrypt';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { B2bRfqService } from './b2b-rfq.service.js';
 import { CreateB2bRfqDto, UpdateB2bRfqStatusDto } from './dto/b2b-rfq.dto.js';
@@ -23,6 +25,11 @@ describe('B2bRfqService & DTO Contract', () => {
     };
     product: {
       findMany: ReturnType<typeof vi.fn>;
+    };
+    user: {
+      findUnique: ReturnType<typeof vi.fn>;
+      create: ReturnType<typeof vi.fn>;
+      update: ReturnType<typeof vi.fn>;
     };
   };
   let n8nMock: { emit: ReturnType<typeof vi.fn> };
@@ -62,6 +69,11 @@ describe('B2bRfqService & DTO Contract', () => {
       },
       product: {
         findMany: vi.fn().mockResolvedValue([]),
+      },
+      user: {
+        findUnique: vi.fn(),
+        create: vi.fn(),
+        update: vi.fn(),
       },
     };
     n8nMock = {
@@ -418,5 +430,141 @@ describe('B2bRfqService & DTO Contract', () => {
       }),
     ).rejects.toThrow(BadRequestException);
     expect(prismaMock.b2bRfq.create).not.toHaveBeenCalled();
+  });
+
+  it('approveRfq (Phase 3) should create exactly 1 B2B account with 7-day temp password, emit webhook, and omit password from response', async () => {
+    const guestRfq = {
+      ...sampleRfq,
+      userId: null,
+      email: 'Partner@Sunrise.VN',
+      provisionedAt: null,
+    };
+    prismaMock.b2bRfq.findUnique.mockResolvedValueOnce(guestRfq);
+    prismaMock.user.findUnique.mockResolvedValueOnce(null);
+    prismaMock.user.create.mockImplementationOnce(async ({ data }) => ({
+      id: 'new-b2b-user-1',
+      email: data.email,
+      passwordHash: data.passwordHash,
+      role: data.role,
+      mustChangePassword: data.mustChangePassword,
+      tempPasswordExpiresAt: data.tempPasswordExpiresAt,
+    }));
+    prismaMock.b2bRfq.update
+      .mockResolvedValueOnce({ ...guestRfq, userId: 'new-b2b-user-1', provisionedAt: new Date() })
+      .mockResolvedValueOnce({
+        ...guestRfq,
+        userId: 'new-b2b-user-1',
+        status: B2bRfqStatus.WON,
+        adminNote: 'Đã duyệt đối tác',
+        provisionedAt: new Date(),
+      });
+
+    const result: any = await service.approveRfq('rfq-1', {
+      adminNote: 'Đã duyệt đối tác',
+    });
+
+    expect(prismaMock.user.create).toHaveBeenCalledTimes(1);
+    const createArgs = prismaMock.user.create.mock.calls[0][0].data;
+    expect(createArgs.email).toBe('partner@sunrise.vn');
+    expect(createArgs.role).toBe(Role.B2B);
+    expect(createArgs.mustChangePassword).toBe(true);
+    expect(createArgs.tempPasswordExpiresAt).toBeInstanceOf(Date);
+    const diffDays =
+      (createArgs.tempPasswordExpiresAt.getTime() - Date.now()) /
+      (24 * 60 * 60 * 1000);
+    expect(diffDays).toBeGreaterThan(6.9);
+    expect(diffDays).toBeLessThanOrEqual(7.1);
+
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'b2b-account-created',
+      expect.objectContaining({
+        event: 'b2b-account-created',
+        email: 'partner@sunrise.vn',
+        companyName: 'Sunrise Cafe',
+        contactName: 'Trần B',
+        validDays: 7,
+        upgradedFromCustomer: false,
+      }),
+    );
+    const emittedTempPassword = n8nMock.emit.mock.calls[0][1].tempPassword;
+    expect(typeof emittedTempPassword).toBe('string');
+    expect(emittedTempPassword.length).toBeGreaterThanOrEqual(12);
+    expect(
+      await bcrypt.compare(emittedTempPassword, createArgs.passwordHash),
+    ).toBe(true);
+
+    // Response MUST NOT expose tempPassword or passwordHash
+    expect(JSON.stringify(result)).not.toContain(emittedTempPassword);
+    expect(result.b2bAccountProvisioning).toEqual(
+      expect.objectContaining({
+        provisioned: true,
+        action: 'CREATED',
+        userId: 'new-b2b-user-1',
+        email: 'partner@sunrise.vn',
+      }),
+    );
+  });
+
+  it('approveRfq should upgrade existing CUSTOMER to B2B without duplicating account', async () => {
+    const rfq = { ...sampleRfq, userId: 'cust-99', provisionedAt: null };
+    prismaMock.b2bRfq.findUnique.mockResolvedValueOnce(rfq);
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'cust-99',
+      email: 'b@sunrise.vn',
+      role: Role.CUSTOMER,
+      phone: null,
+    });
+    prismaMock.user.update.mockResolvedValueOnce({
+      id: 'cust-99',
+      email: 'b@sunrise.vn',
+    });
+    prismaMock.b2bRfq.update
+      .mockResolvedValueOnce({ ...rfq, provisionedAt: new Date() })
+      .mockResolvedValueOnce({ ...rfq, status: B2bRfqStatus.WON });
+
+    const res: any = await service.approveRfq('rfq-1');
+    expect(prismaMock.user.create).not.toHaveBeenCalled();
+    expect(prismaMock.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'cust-99' },
+        data: expect.objectContaining({
+          role: Role.B2B,
+          mustChangePassword: true,
+        }),
+      }),
+    );
+    expect(res.b2bAccountProvisioning.action).toBe('UPGRADED_FROM_CUSTOMER');
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'b2b-account-created',
+      expect.objectContaining({ upgradedFromCustomer: true }),
+    );
+  });
+
+  it('re-approving an already provisioned RFQ or existing B2B user should NOT duplicate user or resend email', async () => {
+    const alreadyProvisioned = {
+      ...sampleRfq,
+      status: B2bRfqStatus.WON,
+      provisionedAt: new Date('2026-12-16T00:00:00.000Z'),
+    };
+    prismaMock.b2bRfq.findUnique.mockResolvedValueOnce(alreadyProvisioned);
+    prismaMock.b2bRfq.update.mockResolvedValueOnce(alreadyProvisioned);
+
+    const res1: any = await service.approveRfq('rfq-1');
+    expect(prismaMock.user.create).not.toHaveBeenCalled();
+    expect(prismaMock.user.update).not.toHaveBeenCalled();
+    expect(n8nMock.emit).not.toHaveBeenCalled();
+    expect(res1.b2bAccountProvisioning.action).toBe('ALREADY_PROVISIONED');
+
+    // Also test internal staff email protection -> 409 Conflict
+    prismaMock.b2bRfq.findUnique.mockResolvedValueOnce({
+      ...sampleRfq,
+      provisionedAt: null,
+    });
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'staff-1',
+      email: 'b@sunrise.vn',
+      role: Role.STAFF,
+    });
+    await expect(service.approveRfq('rfq-1')).rejects.toThrow(ConflictException);
   });
 });

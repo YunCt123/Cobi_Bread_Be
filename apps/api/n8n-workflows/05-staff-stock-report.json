@@ -1,0 +1,74 @@
+{
+  "name": "Cobi Bread - 05 Staff Stock Report to Manager",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "### 05. Staff Stock Report\nNhận webhook POST `/webhook/staff-stock-report` từ `StaffService.createStockReport` và gửi báo tồn chi tiết cho quản lý chi nhánh qua Telegram.",
+        "height": 180,
+        "width": 420
+      },
+      "id": "note-staff-stock-report",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 120]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "staff-stock-report",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-staff-stock-report",
+      "name": "Webhook Staff Stock Report",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 380],
+      "webhookId": "cobi-bread-staff-stock-report"
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_MANAGER_TELEGRAM_CHAT_ID",
+        "text": "={{ (() => {\n  const payload = $('Webhook Staff Stock Report').item.json.body ?? $('Webhook Staff Stock Report').item.json;\n  const items = Array.isArray(payload.items) ? payload.items : [];\n  const lines = items.map((it) => `• ${it.name} (${it.sku || 'N/A'}): còn ${it.remainingQty}, đề xuất nhập ${it.restockQty || 0}${it.note ? ' — ' + it.note : ''}`);\n  return [\n    `📋 <b>BÁO CÁO TỒN KHO CHI NHÁNH</b>`,\n    `🏪 Chi nhánh: <b>${payload.branch?.name || 'N/A'}</b> (${payload.branch?.region || ''})`,\n    `👤 Nhân viên: ${payload.staff?.fullName || 'N/A'} (${payload.staff?.phone || payload.staff?.email || 'N/A'})`,\n    `🕒 Thời gian: ${payload.createdAtFormatted || payload.createdAt || ''}`,\n    `📦 Chi tiết tồn kho:`,\n    ...lines,\n    payload.note ? `📝 Ghi chú: ${payload.note}` : ''\n  ].filter(Boolean).join('\\n');\n})() }}",
+        "additionalFields": {
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "telegram-manager-stock-report",
+      "name": "Notify Branch Manager via Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [540, 380],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Webhook Staff Stock Report": {
+      "main": [
+        [
+          {
+            "node": "Notify Branch Manager via Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    },
+    {
+      "name": "staff-operations"
+    }
+  ]
+}
