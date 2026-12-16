@@ -1,6 +1,15 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsEnum, IsOptional, IsString } from 'class-validator';
-import { Transform } from 'class-transformer';
+import {
+  IsBoolean,
+  IsEnum,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+} from 'class-validator';
+import { Transform, Type } from 'class-transformer';
 import { OrderStatus } from '@prisma/client';
 
 export class QueryOrdersDto {
@@ -25,4 +34,38 @@ export class QueryOrdersDto {
   @IsBoolean()
   @IsOptional()
   unassignedOnly?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Nhóm trạng thái tab quản trị: PENDING_GROUP | PREPARING_GROUP | SHIPPING_GROUP | COMPLETED_GROUP | CANCELLED_GROUP',
+  })
+  @IsIn([
+    'PENDING_GROUP',
+    'PREPARING_GROUP',
+    'SHIPPING_GROUP',
+    'COMPLETED_GROUP',
+    'CANCELLED_GROUP',
+  ])
+  @IsOptional()
+  statusGroup?: string;
+
+  @ApiPropertyOptional({ description: 'Tìm theo mã đơn, tên/SĐT người nhận, email khách' })
+  @IsString()
+  @IsOptional()
+  search?: string;
+
+  @ApiPropertyOptional({ default: 1, minimum: 1 })
+  @IsInt()
+  @Min(1)
+  @IsOptional()
+  @Type(() => Number)
+  page?: number;
+
+  @ApiPropertyOptional({ default: 10, minimum: 1, maximum: 100 })
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  @IsOptional()
+  @Type(() => Number)
+  limit?: number;
 }

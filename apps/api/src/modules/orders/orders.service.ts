@@ -450,27 +450,65 @@ export class OrdersService {
     userRole: Role,
     userBranchId?: string | null,
   ) {
-    const where: Prisma.OrderWhereInput = {};
+    const baseWhere: Prisma.OrderWhereInput = {};
 
     if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
       }
       // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý
-      where.branchId = userBranchId;
+      baseWhere.branchId = userBranchId;
     } else if (query.unassignedOnly) {
-      where.branchId = null;
+      baseWhere.branchId = null;
     } else if (query.branchId) {
-      where.branchId = query.branchId;
+      baseWhere.branchId = query.branchId;
     }
 
+    const where: Prisma.OrderWhereInput = { ...baseWhere };
+
+    const statusGroups: Record<string, OrderStatus[]> = {
+      PENDING_GROUP: [OrderStatus.PENDING, OrderStatus.PAID],
+      PREPARING_GROUP: [OrderStatus.CONFIRMED, OrderStatus.PROCESSING],
+      SHIPPING_GROUP: [OrderStatus.SHIPPING],
+      COMPLETED_GROUP: [OrderStatus.DELIVERED],
+      CANCELLED_GROUP: [OrderStatus.CANCELLED],
+    };
     if (query.status) {
       where.status = query.status;
+    } else if (query.statusGroup && statusGroups[query.statusGroup]) {
+      where.status = { in: statusGroups[query.statusGroup] };
     }
 
-    const orders = await this.prisma.order.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
+    const search = query.search?.trim();
+    if (search) {
+      where.OR = [
+        { orderCode: { contains: search, mode: 'insensitive' } },
+        { user: { email: { contains: search, mode: 'insensitive' } } },
+        {
+          shippingAddress: {
+            path: ['recipientName'],
+            string_contains: search,
+          },
+        },
+        {
+          shippingAddress: {
+            path: ['phone'],
+            string_contains: search,
+          },
+        },
+      ];
+    }
+
+    const isPaginated = query.page !== undefined || query.limit !== undefined;
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query.limit ?? 10));
+
+    const [total, orders] = await Promise.all([
+      isPaginated ? this.prisma.order.count({ where }) : Promise.resolve(0),
+      this.prisma.order.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        ...(isPaginated ? { skip: (page - 1) * limit, take: limit } : {}),
       include: {
         items: {
           include: {
@@ -515,10 +553,52 @@ export class OrdersService {
           },
         },
       },
-    });
+      }),
+    ]);
 
     const withStock = await this.attachCurrentBranchRemainingQty(orders);
-    return withStock.map((o) => this.enrichOrderSummary(o));
+    const data = withStock.map((o) => this.enrichOrderSummary(o));
+
+    if (!isPaginated) {
+      return data;
+    }
+
+    const [statusGroupRows, pendingRows] = await Promise.all([
+      this.prisma.order.groupBy({
+        by: ['status'],
+        where: baseWhere,
+        _count: { _all: true },
+      }),
+      this.prisma.order.findMany({
+        where: { ...baseWhere, status: OrderStatus.PENDING },
+        select: { id: true, orderCode: true },
+        orderBy: { createdAt: 'desc' },
+        take: 100,
+      }),
+    ]);
+    const countOf = (status: OrderStatus) =>
+      statusGroupRows.find((g) => g.status === status)?._count._all ?? 0;
+
+    return {
+      data,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        statusCounts: {
+          ALL: statusGroupRows.reduce((sum, g) => sum + g._count._all, 0),
+          PENDING_GROUP:
+            countOf(OrderStatus.PENDING) + countOf(OrderStatus.PAID),
+          PREPARING_GROUP:
+            countOf(OrderStatus.CONFIRMED) + countOf(OrderStatus.PROCESSING),
+          SHIPPING_GROUP: countOf(OrderStatus.SHIPPING),
+          COMPLETED_GROUP: countOf(OrderStatus.DELIVERED),
+          CANCELLED_GROUP: countOf(OrderStatus.CANCELLED),
+        },
+        pendingOrders: pendingRows,
+      },
+    };
   }
 
   async findOne(

@@ -74,22 +74,24 @@ export class InventoryService {
     userRole?: Role,
     userBranchId?: string | null,
   ) {
-    const where: Prisma.InventoryBatchWhereInput = {};
+    const baseWhere: Prisma.InventoryBatchWhereInput = {};
 
     // Ràng buộc chi nhánh theo quyền hạn
     if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán vào chi nhánh');
       }
-      where.branchId = userBranchId;
+      baseWhere.branchId = userBranchId;
     } else if (query.branchId) {
-      where.branchId = query.branchId;
+      baseWhere.branchId = query.branchId;
     }
 
     // Quét đồng bộ lô quá hạn sang EXPIRED trước khi đọc danh sách
     await this.syncExpiredBatches(
-      typeof where.branchId === 'string' ? where.branchId : undefined,
+      typeof baseWhere.branchId === 'string' ? baseWhere.branchId : undefined,
     );
+
+    const where: Prisma.InventoryBatchWhereInput = { ...baseWhere };
 
     if (query.productId) {
       where.productId = query.productId;
@@ -112,48 +114,159 @@ export class InventoryService {
       where.quantity = { gt: 0 }; // Còn tồn kho
     }
 
-    return this.prisma.inventoryBatch.findMany({
+    if (query.nearExpiryOnly) {
+      where.status = BatchStatus.AVAILABLE;
+      where.expiresAt = { lte: new Date(Date.now() + 48 * 60 * 60 * 1000) };
+    }
+
+    if (query.lowStockOnly) {
+      where.status = BatchStatus.AVAILABLE;
+      where.quantity = { lte: 15 };
+    }
+
+    const search = query.search?.trim();
+    if (search) {
+      where.OR = [
+        { batchCode: { contains: search, mode: 'insensitive' } },
+        { disposalReason: { contains: search, mode: 'insensitive' } },
+        { product: { name: { contains: search, mode: 'insensitive' } } },
+        { product: { nameEn: { contains: search, mode: 'insensitive' } } },
+        { product: { sku: { contains: search, mode: 'insensitive' } } },
+      ];
+    }
+
+    const include = {
+      product: {
+        select: {
+          id: true,
+          name: true,
+          nameEn: true,
+          sku: true,
+          storageType: true,
+          price: true,
+          quantity: true,
+        },
+      },
+      branch: {
+        select: {
+          id: true,
+          name: true,
+          nameEn: true,
+          city: true,
+          region: true,
+        },
+      },
+      receivedBy: {
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+        },
+      },
+      disposedBy: {
+        select: {
+          id: true,
+          fullName: true,
+          email: true,
+        },
+      },
+    } satisfies Prisma.InventoryBatchInclude;
+
+    // Thứ tự FEFO nghiệp vụ: EXPIRED (cần hủy) -> IN_TRANSIT -> AVAILABLE -> DISPOSED,
+    // trong cùng nhóm theo hạn dùng tăng dần. Prisma không sort theo thứ tự enum tùy biến
+    // nên lấy cột nhẹ (id/status/expiresAt) để xếp rồi mới cắt trang.
+    const priority = (status: BatchStatus) =>
+      status === BatchStatus.EXPIRED
+        ? 0
+        : status === BatchStatus.IN_TRANSIT
+          ? 1
+          : status === BatchStatus.AVAILABLE
+            ? 2
+            : 3;
+
+    const lightRows = await this.prisma.inventoryBatch.findMany({
       where,
-      orderBy: {
-        expiresAt: 'asc', // FEFO: Ưu tiên lô hết hạn sớm nhất
-      },
-      include: {
-        product: {
-          select: {
-            id: true,
-            name: true,
-            nameEn: true,
-            sku: true,
-            storageType: true,
-            price: true,
-            quantity: true,
-          },
-        },
-        branch: {
-          select: {
-            id: true,
-            name: true,
-            nameEn: true,
-            city: true,
-            region: true,
-          },
-        },
-        receivedBy: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-          },
-        },
-        disposedBy: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-          },
-        },
-      },
+      select: { id: true, status: true, expiresAt: true },
     });
+    lightRows.sort((a, b) => {
+      const diff = priority(a.status) - priority(b.status);
+      return diff !== 0 ? diff : a.expiresAt.getTime() - b.expiresAt.getTime();
+    });
+
+    const isPaginated = query.page !== undefined || query.limit !== undefined;
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query.limit ?? 10));
+    const total = lightRows.length;
+    const pageIds = isPaginated
+      ? lightRows.slice((page - 1) * limit, page * limit).map((r) => r.id)
+      : lightRows.map((r) => r.id);
+
+    const rows = pageIds.length
+      ? await this.prisma.inventoryBatch.findMany({
+          where: { id: { in: pageIds } },
+          include,
+        })
+      : [];
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const data = pageIds
+      .map((id) => byId.get(id))
+      .filter((r): r is NonNullable<typeof r> => Boolean(r));
+
+    if (!isPaginated) {
+      return data;
+    }
+
+    const now = Date.now();
+    const [statusGroups, nearExpiry, urgent, lowStock] = await Promise.all([
+      this.prisma.inventoryBatch.groupBy({
+        by: ['status'],
+        where: baseWhere,
+        _count: { _all: true },
+      }),
+      this.prisma.inventoryBatch.count({
+        where: {
+          ...baseWhere,
+          status: BatchStatus.AVAILABLE,
+          expiresAt: { lte: new Date(now + 48 * 60 * 60 * 1000) },
+        },
+      }),
+      this.prisma.inventoryBatch.count({
+        where: {
+          ...baseWhere,
+          status: BatchStatus.AVAILABLE,
+          expiresAt: { lte: new Date(now + 24 * 60 * 60 * 1000) },
+        },
+      }),
+      this.prisma.inventoryBatch.count({
+        where: {
+          ...baseWhere,
+          status: BatchStatus.AVAILABLE,
+          quantity: { lte: 15 },
+        },
+      }),
+    ]);
+    const countOf = (status: BatchStatus) =>
+      statusGroups.find((g) => g.status === status)?._count._all ?? 0;
+
+    return {
+      data,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        summary: {
+          total: statusGroups.reduce((sum, g) => sum + g._count._all, 0),
+          inTransit: countOf(BatchStatus.IN_TRANSIT),
+          available: countOf(BatchStatus.AVAILABLE),
+          expired: countOf(BatchStatus.EXPIRED),
+          disposed: countOf(BatchStatus.DISPOSED),
+          nearExpiry,
+          urgent,
+          lowStock,
+        },
+      },
+    };
   }
 
   async createBatch(

@@ -240,11 +240,35 @@ export class B2bRfqService {
     const limit = query.limit ?? 20;
     const skip = (page - 1) * limit;
 
-    const where: Prisma.B2bRfqWhereInput = query.status
-      ? { status: query.status }
+    const search = query.search?.trim();
+    const searchWhere: Prisma.B2bRfqWhereInput = search
+      ? {
+          OR: [
+            { rfqCode: { contains: search, mode: 'insensitive' } },
+            { companyName: { contains: search, mode: 'insensitive' } },
+            { contactName: { contains: search, mode: 'insensitive' } },
+            { email: { contains: search, mode: 'insensitive' } },
+            { phone: { contains: search, mode: 'insensitive' } },
+            { expectedVolume: { contains: search, mode: 'insensitive' } },
+            { adminNote: { contains: search, mode: 'insensitive' } },
+            {
+              items: {
+                some: {
+                  product: {
+                    name: { contains: search, mode: 'insensitive' },
+                  },
+                },
+              },
+            },
+          ],
+        }
       : {};
+    const where: Prisma.B2bRfqWhereInput = {
+      ...(query.status ? { status: query.status } : {}),
+      ...searchWhere,
+    };
 
-    const [data, total] = await Promise.all([
+    const [data, total, statusGroupRows] = await Promise.all([
       this.prisma.b2bRfq.findMany({
         where,
         include: RFQ_ITEMS_INCLUDE,
@@ -253,7 +277,19 @@ export class B2bRfqService {
         take: limit,
       }),
       this.prisma.b2bRfq.count({ where }),
+      this.prisma.b2bRfq.groupBy({
+        by: ['status'],
+        where: searchWhere,
+        _count: { _all: true },
+      }),
     ]);
+
+    const statusCounts: Record<string, number> = {
+      ALL: statusGroupRows.reduce((sum, g) => sum + g._count._all, 0),
+    };
+    for (const row of statusGroupRows) {
+      statusCounts[row.status] = row._count._all;
+    }
 
     return {
       data,
@@ -262,6 +298,7 @@ export class B2bRfqService {
         page,
         limit,
         totalPages: Math.ceil(total / limit),
+        statusCounts,
       },
     };
   }

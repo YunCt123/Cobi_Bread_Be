@@ -21,12 +21,18 @@ export class UsersService {
   constructor(private readonly prisma: PrismaService) {}
 
   async findAll(query: QueryUsersDto) {
-    const { role, search, page = 1, limit = 20 } = query;
+    const { role, search, branchId, page = 1, limit = 20 } = query;
 
     const where: Prisma.UserWhereInput = {};
 
     if (role) {
       where.role = role;
+    }
+
+    if (branchId === 'UNASSIGNED') {
+      where.branchId = null;
+    } else if (branchId) {
+      where.branchId = branchId;
     }
 
     if (search && search.trim() !== '') {
@@ -40,7 +46,9 @@ export class UsersService {
 
     const skip = (page - 1) * limit;
 
-    const [total, users] = await Promise.all([
+    const countWhere: Prisma.UserWhereInput = { ...where };
+    delete countWhere.role;
+    const [total, users, roleGroupRows] = await Promise.all([
       this.prisma.user.count({ where }),
       this.prisma.user.findMany({
         where,
@@ -74,6 +82,11 @@ export class UsersService {
           createdAt: true,
         },
       }),
+      this.prisma.user.groupBy({
+        by: ['role'],
+        where: countWhere,
+        _count: { _all: true },
+      }),
     ]);
 
     const data = users.map((u) => {
@@ -98,6 +111,12 @@ export class UsersService {
         page,
         limit,
         totalPages: Math.ceil(total / limit),
+        roleCounts: {
+          ALL: roleGroupRows.reduce((sum, g) => sum + g._count._all, 0),
+          ...Object.fromEntries(
+            roleGroupRows.map((g) => [g.role, g._count._all]),
+          ),
+        },
       },
     };
   }
