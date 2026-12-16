@@ -411,6 +411,46 @@ export class OrdersService {
     });
   }
 
+  private enrichOrderSummary<
+    T extends {
+      shippingAddress?: unknown;
+      user?: { fullName?: string | null; phone?: string | null } | null;
+      items?: Array<{
+        quantity: number;
+        unitPrice?: number;
+        [key: string]: any;
+      }>;
+    },
+  >(order: T) {
+    const shipping = (order.shippingAddress ?? {}) as Record<string, unknown>;
+    const customerName = String(
+      shipping.recipientName ??
+        shipping.fullName ??
+        shipping.name ??
+        order.user?.fullName ??
+        '',
+    );
+    const customerPhone = String(
+      shipping.phone ?? shipping.phoneNumber ?? order.user?.phone ?? '',
+    );
+
+    const items = (order.items ?? []).map((item) => ({
+      ...item,
+      lineTotal: item.quantity * (item.unitPrice ?? 0),
+    }));
+    const subtotal = items.reduce((sum, it) => sum + it.lineTotal, 0);
+    const totalItems = items.reduce((sum, it) => sum + it.quantity, 0);
+
+    return {
+      ...order,
+      customerName,
+      customerPhone,
+      subtotal,
+      totalItems,
+      ...(order.items && { items }),
+    };
+  }
+
   async findAll(
     query: QueryOrdersDto,
     userRole: Role,
@@ -447,12 +487,15 @@ export class OrdersService {
                 nameEn: true,
                 sku: true,
                 price: true,
+                storageType: true,
+                netWeightG: true,
               },
             },
             batch: {
               select: {
                 id: true,
                 batchCode: true,
+                manufacturedAt: true,
                 expiresAt: true,
               },
             },
@@ -465,6 +508,8 @@ export class OrdersService {
             nameEn: true,
             region: true,
             city: true,
+            address: true,
+            phone: true,
           },
         },
         user: {
@@ -472,12 +517,14 @@ export class OrdersService {
             id: true,
             email: true,
             fullName: true,
+            phone: true,
           },
         },
       },
     });
 
-    return this.attachCurrentBranchRemainingQty(orders);
+    const withStock = await this.attachCurrentBranchRemainingQty(orders);
+    return withStock.map((o) => this.enrichOrderSummary(o));
   }
 
   async findOne(
@@ -501,6 +548,7 @@ export class OrdersService {
             id: true,
             email: true,
             fullName: true,
+            phone: true,
           },
         },
       },
@@ -523,11 +571,77 @@ export class OrdersService {
     }
 
     if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
-      const [enriched] = await this.attachCurrentBranchRemainingQty([order]);
-      return enriched;
+      const [enrichedStock] = await this.attachCurrentBranchRemainingQty([
+        order,
+      ]);
+      return this.enrichOrderSummary(enrichedStock);
     }
 
-    return order;
+    return this.enrichOrderSummary(order);
+  }
+
+  async getPackingSlip(
+    id: string,
+    userRole: Role,
+    userId: string,
+    userBranchId?: string | null,
+  ) {
+    const order: any = await this.findOne(id, userRole, userId, userBranchId);
+    const createdAtDate =
+      order.createdAt instanceof Date
+        ? order.createdAt
+        : new Date(order.createdAt ?? Date.now());
+
+    return {
+      orderId: order.id,
+      orderCode: order.orderCode,
+      createdAt: createdAtDate.toISOString(),
+      createdAtFormatted: formatVietnamDateTime(createdAtDate),
+      status: order.status,
+      paymentMethod: order.paymentMethod,
+      paymentStatus: order.paymentStatus,
+      paidAt: order.paidAt ?? null,
+      paymentReference: order.paymentReference ?? null,
+      deliveryType: order.deliveryType,
+      branch: order.branch
+        ? {
+            id: order.branch.id,
+            name: order.branch.name,
+            nameEn: order.branch.nameEn ?? null,
+            region: order.branch.region ?? null,
+            address: order.branch.address ?? null,
+            phone: order.branch.phone ?? null,
+          }
+        : null,
+      customer: {
+        name: order.customerName,
+        phone: order.customerPhone,
+        email: order.customerEmail ?? order.user?.email ?? null,
+      },
+      shippingAddress: order.shippingAddress,
+      items: (order.items ?? []).map((item: any) => ({
+        id: item.id,
+        productId: item.productId,
+        sku: item.product?.sku ?? null,
+        name: item.product?.name ?? null,
+        nameEn: item.product?.nameEn ?? null,
+        storageType: item.product?.storageType ?? null,
+        netWeightG: item.product?.netWeightG ?? null,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        lineTotal: item.lineTotal,
+        batchId: item.batchId ?? null,
+        batchCode: item.batch?.batchCode ?? null,
+        manufacturedAt: item.batch?.manufacturedAt ?? null,
+        expiresAt: item.batch?.expiresAt ?? null,
+        currentBranchRemainingQty: item.currentBranchRemainingQty ?? 0,
+      })),
+      totalItems: order.totalItems,
+      subtotal: order.subtotal,
+      discountAmount: order.discountAmount ?? 0,
+      totalAmount: order.totalAmount,
+      note: order.note ?? null,
+    };
   }
 
   async assignBranch(

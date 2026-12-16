@@ -37,6 +37,8 @@ enum PaymentMethod {
 enum BatchStatus {
   IN_TRANSIT
   AVAILABLE
+  EXPIRED
+  DISPOSED
 }
 
 enum PaymentStatus {
@@ -106,6 +108,7 @@ model User {
   orders          Order[]
   b2bRfqs         B2bRfq[]
   receivedBatches InventoryBatch[] @relation("ReceivedInventoryBatches")
+  disposedBatches InventoryBatch[] @relation("DisposedInventoryBatches")
   createdAt       DateTime         @default(now()) @map("created_at")
 
   @@map("users")
@@ -148,6 +151,7 @@ model Product {
   isActive             Boolean          @default(true) @map("is_active")
   inventoryBatches     InventoryBatch[]
   orderItems           OrderItem[]
+  b2bRfqItems          B2bRfqItem[]
   createdAt            DateTime         @default(now()) @map("created_at")
   updatedAt            DateTime         @updatedAt @map("updated_at")
 
@@ -172,6 +176,10 @@ model InventoryBatch {
   receivedAt     DateTime?   @map("received_at")
   receivedById   String?     @map("received_by_id")
   receivedBy     User?       @relation("ReceivedInventoryBatches", fields: [receivedById], references: [id], onDelete: SetNull)
+  disposedAt     DateTime?   @map("disposed_at")
+  disposedById   String?     @map("disposed_by_id")
+  disposedBy     User?       @relation("DisposedInventoryBatches", fields: [disposedById], references: [id], onDelete: SetNull)
+  disposalReason String?     @map("disposal_reason") @db.Text
   orderItems     OrderItem[]
   createdAt      DateTime    @default(now()) @map("created_at")
   updatedAt      DateTime    @updatedAt @map("updated_at")
@@ -189,9 +197,11 @@ model Order {
   branchId        String?       @map("branch_id")
   branch          Branch?       @relation(fields: [branchId], references: [id], onDelete: Restrict)
   status          OrderStatus   @default(PENDING)
-  paymentMethod   PaymentMethod @map("payment_method")
-  paymentStatus   PaymentStatus @default(UNPAID) @map("payment_status")
-  deliveryType    DeliveryType  @map("delivery_type")
+  paymentMethod    PaymentMethod @map("payment_method")
+  paymentStatus    PaymentStatus @default(UNPAID) @map("payment_status")
+  paidAt           DateTime?     @map("paid_at")
+  paymentReference String?       @unique @map("payment_reference")
+  deliveryType     DeliveryType  @map("delivery_type")
   customerEmail   String?       @map("customer_email")
   discountAmount  Int           @default(0) @map("discount_amount")
   totalAmount     Int           @map("total_amount")
@@ -249,6 +259,7 @@ model B2bRfq {
   notes            String?
   adminNote        String?      @map("admin_note")
   status           B2bRfqStatus @default(NEW)
+  items            B2bRfqItem[]
   createdAt        DateTime     @default(now()) @map("created_at")
   updatedAt        DateTime     @updatedAt @map("updated_at")
 
@@ -256,4 +267,19 @@ model B2bRfq {
   @@index([userId])
   @@index([email])
   @@map("b2b_rfqs")
+}
+
+model B2bRfqItem {
+  id        String   @id @default(uuid())
+  rfqId     String   @map("rfq_id")
+  rfq       B2bRfq   @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  productId String   @map("product_id")
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity  Int?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([rfqId, productId])
+  @@index([rfqId])
+  @@index([productId])
+  @@map("b2b_rfq_items")
 }

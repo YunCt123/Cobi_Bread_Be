@@ -14,6 +14,7 @@ import { UploadsModule } from './modules/uploads/uploads.module.js';
 import { N8nModule } from './modules/n8n/n8n.module.js';
 import { B2bRfqModule } from './modules/b2b-rfq/b2b-rfq.module.js';
 import { RealtimeModule } from './modules/realtime/realtime.module.js';
+import { PaymentsModule } from './modules/payments/payments.module.js';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { RealtimeModule } from './modules/realtime/realtime.module.js';
     ProductsModule,
     InventoryModule,
     OrdersModule,
+    PaymentsModule,
     UsersModule,
     AnalyticsModule,
     UploadsModule,

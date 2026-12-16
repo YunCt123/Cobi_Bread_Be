@@ -19,6 +19,7 @@ describe('InventoryService', () => {
       groupBy: ReturnType<typeof vi.fn>;
       create: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
+      updateMany: ReturnType<typeof vi.fn>;
       delete: ReturnType<typeof vi.fn>;
     };
     branch: { findUnique: ReturnType<typeof vi.fn> };
@@ -44,11 +45,12 @@ describe('InventoryService', () => {
   beforeEach(() => {
     prismaMock = {
       inventoryBatch: {
-        findMany: vi.fn(),
+        findMany: vi.fn().mockResolvedValue([]),
         findUnique: vi.fn(),
         groupBy: vi.fn(),
         create: vi.fn(),
         update: vi.fn(),
+        updateMany: vi.fn().mockResolvedValue({ count: 0 }),
         delete: vi.fn(),
       },
       branch: { findUnique: vi.fn() },
@@ -152,12 +154,18 @@ describe('InventoryService', () => {
     expect(res).toEqual({ deleted: true, id: 'batch-1' });
   });
 
-  it('getAlerts should return expiring batches (<= 2 days) and active low-stock products (<= 10)', async () => {
+  it('getAlerts should sync expired batches and return expiringBatches, expiredBatches, and lowStockProducts', async () => {
     const expiring = [sampleBatch];
+    const expiredPending = [
+      { ...sampleBatch, id: 'batch-exp', status: BatchStatus.EXPIRED },
+    ];
     const lowStock = [
       { id: 'prod-low', name: 'Bánh Croissant', sku: 'CR-01', quantity: 5 },
     ];
-    prismaMock.inventoryBatch.findMany.mockResolvedValue(expiring);
+    prismaMock.inventoryBatch.findMany
+      .mockResolvedValueOnce([]) // syncExpiredBatches
+      .mockResolvedValueOnce(expiring) // expiringBatches
+      .mockResolvedValueOnce(expiredPending); // expiredBatches
     prismaMock.product.findMany.mockResolvedValue(lowStock);
 
     const result = await service.getAlerts();
@@ -168,10 +176,18 @@ describe('InventoryService', () => {
           status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: expect.objectContaining({
-            gte: expect.any(Date),
+            gt: expect.any(Date),
             lte: expect.any(Date),
           }),
         }),
+      }),
+    );
+    expect(prismaMock.inventoryBatch.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          status: BatchStatus.EXPIRED,
+          quantity: { gt: 0 },
+        },
       }),
     );
     expect(prismaMock.product.findMany).toHaveBeenCalledWith(
@@ -180,6 +196,7 @@ describe('InventoryService', () => {
       }),
     );
     expect(result.expiringBatches).toEqual(expiring);
+    expect(result.expiredBatches).toEqual(expiredPending);
     expect(result.lowStockProducts).toEqual(lowStock);
     expect(result.generatedAt).toEqual(expect.any(String));
   });
@@ -197,7 +214,9 @@ describe('InventoryService', () => {
     });
 
     // 1. Trước khi nhận hàng (chỉ có lô IN_TRANSIT -> truy vấn status: AVAILABLE trả về [])
-    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([]);
+    prismaMock.inventoryBatch.findMany
+      .mockResolvedValueOnce([]) // syncExpiredBatches
+      .mockResolvedValueOnce([]); // active batches
     const beforeReceive = await service.getAvailability({
       branchId: 'branch-q7',
       productId: 'prod-1',
@@ -238,12 +257,114 @@ describe('InventoryService', () => {
     });
 
     // 3. Sau khi nhận hàng, tồn khả dụng được cộng 20
-    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([sampleBatch]);
+    prismaMock.inventoryBatch.findMany
+      .mockResolvedValueOnce([]) // syncExpiredBatches
+      .mockResolvedValueOnce([sampleBatch]); // active batches
     const afterReceive = await service.getAvailability({
       branchId: 'branch-q7',
       productId: 'prod-1',
     });
     expect(afterReceive.totalAvailable).toBe(20);
+  });
+
+  it('syncExpiredBatches should transition overdue AVAILABLE batches to EXPIRED and emit inventory:updated', async () => {
+    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { id: 'batch-exp-1', branchId: 'branch-q7', productId: 'prod-1' },
+    ]);
+    prismaMock.inventoryBatch.updateMany.mockResolvedValueOnce({ count: 1 });
+
+    const count = await service.syncExpiredBatches('branch-q7');
+
+    expect(count).toBe(1);
+    expect(prismaMock.inventoryBatch.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: { in: ['batch-exp-1'] },
+        status: BatchStatus.AVAILABLE,
+      },
+      data: {
+        status: BatchStatus.EXPIRED,
+      },
+    });
+    expect(realtimeMock.emitInventoryUpdated).toHaveBeenCalledWith({
+      branchId: 'branch-q7',
+      productId: 'prod-1',
+      action: 'expired',
+    });
+  });
+
+  it('disposeBatch should transition EXPIRED -> DISPOSED with audit fields and reject non-expired batches', async () => {
+    const expiredBatch = {
+      ...sampleBatch,
+      id: 'batch-exp',
+      status: BatchStatus.EXPIRED,
+      expiresAt: new Date('2020-01-01T00:00:00.000Z'),
+    };
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce(expiredBatch);
+    prismaMock.inventoryBatch.update.mockResolvedValueOnce({
+      ...expiredBatch,
+      status: BatchStatus.DISPOSED,
+      disposedAt: new Date(),
+      disposedById: 'mgr-q7',
+      disposalReason: 'Hết hạn sử dụng',
+    });
+
+    const disposed = await service.disposeBatch(
+      'batch-exp',
+      { reason: ' Hết hạn sử dụng ' },
+      Role.BRANCH_MANAGER,
+      'mgr-q7',
+      'branch-q7',
+    );
+    expect(disposed.status).toBe(BatchStatus.DISPOSED);
+    expect(disposed.disposedById).toBe('mgr-q7');
+    expect(disposed.disposalReason).toBe('Hết hạn sử dụng');
+    expect(realtimeMock.emitInventoryUpdated).toHaveBeenCalledWith({
+      branchId: 'branch-q7',
+      productId: 'prod-1',
+      action: 'disposed',
+    });
+
+    // Reject AVAILABLE batch that has NOT expired yet -> 400
+    const futureBatch = {
+      ...sampleBatch,
+      status: BatchStatus.AVAILABLE,
+      expiresAt: new Date(Date.now() + 5 * 24 * 60 * 60 * 1000),
+    };
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce(futureBatch);
+    await expect(
+      service.disposeBatch(
+        'batch-1',
+        { reason: 'Hủy nhầm' },
+        Role.ADMIN,
+        'admin-1',
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Reject IN_TRANSIT -> 400
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce({
+      ...sampleBatch,
+      status: BatchStatus.IN_TRANSIT,
+    });
+    await expect(
+      service.disposeBatch(
+        'batch-1',
+        { reason: 'Đang giao' },
+        Role.ADMIN,
+        'admin-1',
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Reject wrong branch for BRANCH_MANAGER -> 403
+    prismaMock.inventoryBatch.findUnique.mockResolvedValueOnce(expiredBatch);
+    await expect(
+      service.disposeBatch(
+        'batch-exp',
+        { reason: 'Hết hạn' },
+        Role.BRANCH_MANAGER,
+        'mgr-other',
+        'branch-other',
+      ),
+    ).rejects.toThrow(ForbiddenException);
   });
 
   it('receiveBatch should forbid wrong branch (403) and reject already AVAILABLE batch (400)', async () => {

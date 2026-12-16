@@ -73,6 +73,7 @@ export class RealtimeService {
     orderId: string;
     orderCode?: string;
     status?: string;
+    paymentStatus?: string;
     branchId: string | null;
     userId: string | null;
     action?: string;

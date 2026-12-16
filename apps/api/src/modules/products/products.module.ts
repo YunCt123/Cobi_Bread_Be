@@ -6,7 +6,7 @@ import { ProductsService } from './products.service.js';
 @Module({
   imports: [
     JwtModule.register({
-      secret: process.env.JWT_SECRET || 'cobi_bread_super_secret_jwt_key_2025',
+      secret: process.env.JWT_SECRET,
     }),
   ],
   controllers: [ProductsController],
