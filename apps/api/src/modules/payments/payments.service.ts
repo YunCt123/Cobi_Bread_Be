@@ -14,6 +14,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
+import { resolveOrderBreakdown } from '../orders/shipping-fee.helper.js';
 import { parseVnpayPayDate, VnpayService } from './vnpay.service.js';
 
 export interface VnpayIpnResponse {
@@ -116,6 +117,8 @@ export class PaymentsService {
         status: true,
         paymentMethod: true,
         paymentStatus: true,
+        discountAmount: true,
+        shippingFee: true,
         totalAmount: true,
         paidAt: true,
         paymentReference: true,
@@ -148,6 +151,8 @@ export class PaymentsService {
       paymentMethod: order.paymentMethod,
       paymentStatus: order.paymentStatus,
       orderStatus: order.status,
+      discountAmount: order.discountAmount,
+      shippingFee: order.shippingFee,
       totalAmount: order.totalAmount,
       paidAt: order.paidAt,
       paymentReference: order.paymentReference,
@@ -174,6 +179,12 @@ export class PaymentsService {
     const order = await this.prisma.order.findUnique({
       where: { orderCode },
       include: {
+        items: {
+          select: {
+            quantity: true,
+            unitPrice: true,
+          },
+        },
         branch: true,
         user: {
           select: {
@@ -240,6 +251,12 @@ export class PaymentsService {
         paymentReference,
       },
       include: {
+        items: {
+          select: {
+            quantity: true,
+            unitPrice: true,
+          },
+        },
         branch: true,
         user: {
           select: {
@@ -262,6 +279,8 @@ export class PaymentsService {
       action: 'payment_confirmed',
     });
 
+    const breakdown = resolveOrderBreakdown(updated);
+
     await this.n8nService.emit('order-status', {
       event: 'order-status',
       orderId: updated.id,
@@ -271,6 +290,9 @@ export class PaymentsService {
       paymentStatus: updated.paymentStatus,
       paymentReference: updated.paymentReference,
       paidAt: updated.paidAt,
+      subtotal: breakdown.subtotal,
+      discountAmount: breakdown.discountAmount,
+      shippingFee: breakdown.shippingFee,
       totalAmount: updated.totalAmount,
       customerEmail: updated.customerEmail ?? null,
       shippingAddress: updated.shippingAddress,

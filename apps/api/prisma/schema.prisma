@@ -204,6 +204,7 @@ model Order {
   deliveryType     DeliveryType  @map("delivery_type")
   customerEmail   String?       @map("customer_email")
   discountAmount  Int           @default(0) @map("discount_amount")
+  shippingFee     Int           @default(0) @map("shipping_fee")
   totalAmount     Int           @map("total_amount")
   shippingAddress Json          @map("shipping_address")
   note            String?       @db.Text

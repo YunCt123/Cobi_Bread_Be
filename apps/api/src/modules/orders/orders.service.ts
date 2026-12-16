@@ -20,6 +20,11 @@ import { CreateOrderDto } from './dto/create-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
+import {
+  calculateOrderTotalAmount,
+  calculateShippingFee,
+  resolveOrderBreakdown,
+} from './shipping-fee.helper.js';
 
 function formatVietnamDateTime(date: Date): string {
   return new Intl.DateTimeFormat('vi-VN', {
@@ -117,6 +122,7 @@ export class OrdersService {
 
     let subtotal = 0;
     let discountAmount = 0;
+    let shippingFee = 0;
 
     const createdOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
@@ -219,7 +225,7 @@ export class OrdersService {
         });
       }
 
-      // 4. Tính subtotal, discountAmount và totalAmount
+      // 4. Tính subtotal, discountAmount, shippingFee và totalAmount
       subtotal = orderItemsToCreate.reduce(
         (sum, it) => sum + it.quantity * it.unitPrice,
         0,
@@ -228,7 +234,12 @@ export class OrdersService {
         Math.max(0, dto.discountAmount ?? 0),
         subtotal,
       );
-      const totalAmount = Math.max(0, subtotal - discountAmount);
+      shippingFee = calculateShippingFee(dto.deliveryType);
+      const totalAmount = calculateOrderTotalAmount(
+        subtotal,
+        discountAmount,
+        shippingFee,
+      );
 
       // 5. Tạo mã đơn hàng dạng CB-YYYYMMDD-XXXX
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
@@ -251,6 +262,7 @@ export class OrdersService {
           deliveryType: dto.deliveryType,
           customerEmail: dto.customerEmail.trim(),
           discountAmount,
+          shippingFee,
           totalAmount,
           shippingAddress: dto.shippingAddress,
           note: dto.note?.trim() ?? null,
@@ -342,6 +354,7 @@ export class OrdersService {
       totalItems,
       subtotal,
       discountAmount,
+      shippingFee,
       totalAmount: createdOrder.totalAmount,
       note: createdOrder.note ?? null,
       hasFreshItems,
@@ -713,6 +726,7 @@ export class OrdersService {
       totalItems: order.totalItems,
       subtotal: order.subtotal,
       discountAmount: order.discountAmount ?? 0,
+      shippingFee: order.shippingFee ?? 0,
       totalAmount: order.totalAmount,
       note: order.note ?? null,
     };
@@ -1035,6 +1049,7 @@ export class OrdersService {
       branch?: unknown;
       user?: unknown;
     };
+    const breakdown = resolveOrderBreakdown(updatedOrder);
 
     await this.n8nService.emit('order-status', {
       event: 'order-status',
@@ -1043,6 +1058,9 @@ export class OrdersService {
       previousStatus: order.status,
       status: updatedOrder.status,
       paymentStatus: updatedOrder.paymentStatus,
+      subtotal: breakdown.subtotal,
+      discountAmount: breakdown.discountAmount,
+      shippingFee: breakdown.shippingFee,
       totalAmount: updatedOrder.totalAmount,
       customerEmail: updatedOrder.customerEmail ?? null,
       shippingAddress: updatedOrder.shippingAddress,

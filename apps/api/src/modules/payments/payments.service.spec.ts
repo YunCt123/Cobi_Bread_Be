@@ -228,7 +228,10 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
       status: OrderStatus.PENDING,
       paymentMethod: PaymentMethod.BANK_TRANSFER,
       paymentStatus: PaymentStatus.UNPAID,
+      discountAmount: 0,
+      shippingFee: 25000,
       totalAmount: 150000,
+      items: [{ quantity: 5, unitPrice: 25000 }],
       paymentReference: null,
       paidAt: null,
       customerEmail: 'cust@example.com',
@@ -309,6 +312,10 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
         orderCode: 'CB-20261210-1234',
         paymentStatus: PaymentStatus.PAID,
         paymentReference: 'VNP142536',
+        subtotal: 125000,
+        discountAmount: 0,
+        shippingFee: 25000,
+        totalAmount: 150000,
       }),
     );
 

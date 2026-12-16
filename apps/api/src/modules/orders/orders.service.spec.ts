@@ -256,7 +256,8 @@ describe('OrdersService', () => {
       data: { quantity: { decrement: 3 } },
     });
     expect(order.paymentStatus).toBe(PaymentStatus.UNPAID);
-    expect(order.totalAmount).toBe(135000);
+    expect(order.shippingFee).toBe(25000);
+    expect(order.totalAmount).toBe(160000);
     expect(n8nMock.emit).toHaveBeenCalledWith(
       'order-created',
       expect.objectContaining({
@@ -270,7 +271,8 @@ describe('OrdersService', () => {
         totalItems: 5,
         subtotal: 150000,
         discountAmount: 15000,
-        totalAmount: 135000,
+        shippingFee: 25000,
+        totalAmount: 160000,
         hasFreshItems: true,
         hasFrozenItems: false,
         branch: {
@@ -304,6 +306,135 @@ describe('OrdersService', () => {
       action: 'order_created',
     });
   });
+
+  it.each([
+    {
+      label: 'EXPRESS_NOW adds 25,000 shippingFee',
+      deliveryType: DeliveryType.EXPRESS_NOW,
+      unitPrice: 79000,
+      quantity: 1,
+      discountAmount: 0,
+      expectedSubtotal: 79000,
+      expectedDiscount: 0,
+      expectedShippingFee: 25000,
+      expectedTotal: 104000,
+    },
+    {
+      label: 'SCHEDULED adds 25,000 shippingFee',
+      deliveryType: DeliveryType.SCHEDULED,
+      unitPrice: 40000,
+      quantity: 2,
+      discountAmount: 10000,
+      expectedSubtotal: 80000,
+      expectedDiscount: 10000,
+      expectedShippingFee: 25000,
+      expectedTotal: 95000,
+    },
+    {
+      label: 'PICKUP has 0 shippingFee',
+      deliveryType: DeliveryType.PICKUP,
+      unitPrice: 40000,
+      quantity: 2,
+      discountAmount: 10000,
+      expectedSubtotal: 80000,
+      expectedDiscount: 10000,
+      expectedShippingFee: 0,
+      expectedTotal: 70000,
+    },
+    {
+      label: 'discount > subtotal on EXPRESS_NOW clamps goods to 0 and keeps totalAmount = shippingFee (25,000)',
+      deliveryType: DeliveryType.EXPRESS_NOW,
+      unitPrice: 30000,
+      quantity: 1,
+      discountAmount: 50000,
+      expectedSubtotal: 30000,
+      expectedDiscount: 30000,
+      expectedShippingFee: 25000,
+      expectedTotal: 25000,
+    },
+    {
+      label: 'discount > subtotal on PICKUP keeps totalAmount = 0 (non-negative)',
+      deliveryType: DeliveryType.PICKUP,
+      unitPrice: 30000,
+      quantity: 1,
+      discountAmount: 50000,
+      expectedSubtotal: 30000,
+      expectedDiscount: 30000,
+      expectedShippingFee: 0,
+      expectedTotal: 0,
+    },
+  ])(
+    'createOrder shipping fee calculation: $label',
+    async ({
+      deliveryType,
+      unitPrice,
+      quantity,
+      discountAmount,
+      expectedSubtotal,
+      expectedDiscount,
+      expectedShippingFee,
+      expectedTotal,
+    }) => {
+      txMock.branch.findUnique.mockResolvedValue({
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái, Q7',
+        isActive: true,
+      });
+      txMock.product.findUnique.mockResolvedValue({
+        id: 'prod-1',
+        name: 'Bánh Mì Kem Tươi',
+        price: unitPrice,
+        quantity: 20,
+        isActive: true,
+        storageType: StorageType.FRESH,
+      });
+      txMock.inventoryBatch.findMany.mockResolvedValue([
+        { id: 'batch-1', quantity: 10, status: BatchStatus.AVAILABLE },
+      ]);
+      txMock.inventoryBatch.update.mockResolvedValue({});
+      txMock.product.update.mockResolvedValue({});
+      txMock.order.create.mockImplementation(async ({ data }) => ({
+        id: 'order-calc',
+        createdAt: new Date('2026-12-16T10:00:00.000Z'),
+        ...data,
+        branch: {
+          id: 'branch-q7',
+          name: 'Cobi Bread Tower',
+          region: 'Hồ Chí Minh',
+          address: '69 Hoàng Văn Thái, Q7',
+        },
+        items: [],
+      }));
+
+      const order = await service.createOrder(
+        {
+          branchId: 'branch-q7',
+          items: [{ productId: 'prod-1', quantity }],
+          paymentMethod: PaymentMethod.COD,
+          deliveryType,
+          customerEmail: 'khach@example.com',
+          discountAmount,
+          shippingAddress: { recipientName: 'Minh', phone: '0909888777', address: 'Q7' },
+        },
+        'cust-1',
+      );
+
+      expect(order.shippingFee).toBe(expectedShippingFee);
+      expect(order.discountAmount).toBe(expectedDiscount);
+      expect(order.totalAmount).toBe(expectedTotal);
+      expect(n8nMock.emit).toHaveBeenCalledWith(
+        'order-created',
+        expect.objectContaining({
+          subtotal: expectedSubtotal,
+          discountAmount: expectedDiscount,
+          shippingFee: expectedShippingFee,
+          totalAmount: expectedTotal,
+        }),
+      );
+    },
+  );
 
   it('createOrder should reject with 400 BadRequestException when quantity exceeds AVAILABLE stock at chosen branch', async () => {
     txMock.branch.findUnique.mockResolvedValue({
@@ -354,11 +485,11 @@ describe('OrdersService', () => {
       { branchId: 'branch-q7', productId: 'prod-1', quantity: 14 },
     ]);
 
-    const orders = await service.findAll(
+    const orders = (await service.findAll(
       { branchId: 'branch-hanoi', unassignedOnly: true },
       Role.BRANCH_MANAGER,
       'branch-q7',
-    );
+    )) as any[];
 
     expect(prismaMock.order.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -426,7 +557,18 @@ describe('OrdersService', () => {
       id: 'order-1',
       branchId: 'branch-q7',
       status: OrderStatus.CONFIRMED,
-      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 3 }],
+      discountAmount: 10000,
+      shippingFee: 25000,
+      totalAmount: 105000,
+      items: [
+        {
+          id: 'oi-1',
+          productId: 'prod-1',
+          batchId: 'batch-1',
+          quantity: 3,
+          unitPrice: 30000,
+        },
+      ],
     });
     prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([
       { branchId: 'branch-q7', productId: 'prod-1', quantity: 7 },
@@ -450,6 +592,10 @@ describe('OrdersService', () => {
         orderId: 'order-1',
         previousStatus: OrderStatus.PENDING,
         status: OrderStatus.CONFIRMED,
+        subtotal: 90000,
+        discountAmount: 10000,
+        shippingFee: 25000,
+        totalAmount: 105000,
       }),
     );
   });
@@ -512,7 +658,8 @@ describe('OrdersService', () => {
       deliveryType: DeliveryType.EXPRESS_NOW,
       customerEmail: 'khach@cobibread.vn',
       discountAmount: 10000,
-      totalAmount: 50000,
+      shippingFee: 25000,
+      totalAmount: 75000,
       shippingAddress: {
         recipientName: 'Trần An',
         phone: '0909000111',
@@ -579,7 +726,8 @@ describe('OrdersService', () => {
     expect(slip.totalItems).toBe(2);
     expect(slip.subtotal).toBe(60000);
     expect(slip.discountAmount).toBe(10000);
-    expect(slip.totalAmount).toBe(50000);
+    expect(slip.shippingFee).toBe(25000);
+    expect(slip.totalAmount).toBe(75000);
     expect(slip.items[0]).toEqual(
       expect.objectContaining({
         sku: 'CB-BMKT-75',
