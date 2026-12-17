@@ -585,6 +585,7 @@ export class OrdersService {
     T extends {
       shippingAddress?: unknown;
       user?: { fullName?: string | null; phone?: string | null } | null;
+      staff?: { id?: string; fullName?: string | null; email?: string | null } | null;
       items?: Array<{
         quantity: number;
         unitPrice?: number;
@@ -603,6 +604,7 @@ export class OrdersService {
     const customerPhone = String(
       shipping.phone ?? shipping.phoneNumber ?? order.user?.phone ?? '',
     );
+    const staffName = order.staff?.fullName ?? null;
 
     const items = (order.items ?? []).map((item) => ({
       ...item,
@@ -615,6 +617,7 @@ export class OrdersService {
       ...order,
       customerName,
       customerPhone,
+      staffName,
       subtotal,
       totalItems,
       ...(order.items && { items }),
@@ -625,6 +628,7 @@ export class OrdersService {
     query: QueryOrdersDto,
     userRole: Role,
     userBranchId?: string | null,
+    userId?: string | null,
   ) {
     const baseWhere: Prisma.OrderWhereInput = {};
 
@@ -645,8 +649,22 @@ export class OrdersService {
           'Nhân viên chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
         );
       }
+      if (
+        userRole === Role.STAFF &&
+        query.staffId &&
+        userId &&
+        query.staffId.trim() !== userId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem đơn POS của chính mình',
+        );
+      }
       // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý / nhân viên
       baseWhere.branchId = userBranchId;
+      // STAFF chỉ thấy đơn POS do chính mình bán
+      if (userRole === Role.STAFF && userId) {
+        baseWhere.staffId = userId;
+      }
     } else if (query.unassignedOnly) {
       baseWhere.branchId = null;
     } else if (query.branchId) {
@@ -654,6 +672,15 @@ export class OrdersService {
     }
 
     const where: Prisma.OrderWhereInput = { ...baseWhere };
+
+    // ADMIN & BRANCH_MANAGER có thể lọc theo nhân viên bán (staffId) hoặc chỉ đơn POS (posOnly)
+    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+      if (query.staffId?.trim()) {
+        where.staffId = query.staffId.trim();
+      } else if (query.posOnly) {
+        where.staffId = { not: null };
+      }
+    }
 
     const statusGroups: Record<string, OrderStatus[]> = {
       PENDING_GROUP: [OrderStatus.PENDING, OrderStatus.PAID],
@@ -741,6 +768,13 @@ export class OrdersService {
             phone: true,
           },
         },
+        staff: {
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+          },
+        },
       },
       }),
     ]);
@@ -814,6 +848,13 @@ export class OrdersService {
             phone: true,
           },
         },
+        staff: {
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+          },
+        },
       },
     });
 
@@ -832,6 +873,15 @@ export class OrdersService {
       if (!userBranchId || order.branchId !== userBranchId) {
         throw new ForbiddenException(
           'Bạn chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
+        );
+      }
+      if (
+        userRole === Role.STAFF &&
+        order.staffId !== null &&
+        order.staffId !== userId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên không có quyền xem đơn POS của nhân viên khác',
         );
       }
     }
@@ -1033,9 +1083,29 @@ export class OrdersService {
         );
       }
     } else if (userRole === Role.STAFF) {
-      throw new ForbiddenException(
-        'Nhân viên chi nhánh không có quyền thay đổi trạng thái đơn hàng',
-      );
+      if (!userBranchId || order.branchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền thao tác đơn hàng thuộc chi nhánh của mình',
+        );
+      }
+      if (!order.staffId) {
+        throw new ForbiddenException(
+          'Nhân viên chi nhánh không có quyền thay đổi trạng thái đơn đặt online',
+        );
+      }
+      if (order.staffId !== userId) {
+        throw new ForbiddenException(
+          'Nhân viên không có quyền sửa hoặc hủy đơn POS của nhân viên khác',
+        );
+      }
+      if (dto.status !== OrderStatus.CANCELLED) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền hủy đơn POS do chính mình tạo',
+        );
+      }
+      if (order.status === OrderStatus.CANCELLED) {
+        throw new BadRequestException('Đơn POS này đã được hủy trước đó');
+      }
     } else if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
         throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
@@ -1263,6 +1333,13 @@ export class OrdersService {
               phone: true,
             },
           },
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
         },
       });
     });
@@ -1383,13 +1460,17 @@ export class OrdersService {
       });
     }
 
-    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+    if (
+      userRole === Role.ADMIN ||
+      userRole === Role.BRANCH_MANAGER ||
+      userRole === Role.STAFF
+    ) {
       const [enriched] = await this.attachCurrentBranchRemainingQty([
         updatedOrder,
       ]);
-      return enriched;
+      return this.enrichOrderSummary(enriched);
     }
 
-    return updatedOrder;
+    return this.enrichOrderSummary(updatedOrder);
   }
 }

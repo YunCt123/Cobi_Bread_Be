@@ -1076,4 +1076,133 @@ describe('OrdersService', () => {
     );
     expect(n8nMock.emit).not.toHaveBeenCalled();
   });
+
+  it('Mục 2 (multi-staff POS): STAFF only sees/cancels own POS orders, gets 403 on other staff POS orders, and manager can filter by staffId with staffName', async () => {
+    // 1. STAFF findAll strictly scopes to own staffId + branchId and returns staffName
+    prismaMock.order.findMany.mockResolvedValueOnce([
+      {
+        id: 'pos-a1',
+        branchId: 'branch-a',
+        staffId: 'staff-a1',
+        staff: { id: 'staff-a1', fullName: 'Nguyễn An', email: 'an@cobi.vn' },
+        items: [{ id: 'oi-1', productId: 'prod-1', quantity: 1, unitPrice: 30000 }],
+      },
+    ]);
+    const staffOrders = (await service.findAll(
+      {},
+      Role.STAFF,
+      'branch-a',
+      'staff-a1',
+    )) as any[];
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          staffId: 'staff-a1',
+        }),
+      }),
+    );
+    expect(staffOrders[0].staffName).toBe('Nguyễn An');
+
+    // STAFF requesting another staffId -> 403
+    await expect(
+      service.findAll({ staffId: 'staff-a2' }, Role.STAFF, 'branch-a', 'staff-a1'),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2. BRANCH_MANAGER can filter by staffId and sees staffName
+    prismaMock.order.findMany.mockResolvedValueOnce([
+      {
+        id: 'pos-a2',
+        branchId: 'branch-a',
+        staffId: 'staff-a2',
+        staff: { id: 'staff-a2', fullName: 'Trần Bình', email: 'binh@cobi.vn' },
+        items: [],
+      },
+    ]);
+    const mgrOrders = (await service.findAll(
+      { staffId: 'staff-a2' },
+      Role.BRANCH_MANAGER,
+      'branch-a',
+      'mgr-a',
+    )) as any[];
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          staffId: 'staff-a2',
+        }),
+      }),
+    );
+    expect(mgrOrders[0].staffName).toBe('Trần Bình');
+
+    // 3. STAFF findOne on another staff's POS order -> 403
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'pos-a2',
+      branchId: 'branch-a',
+      staffId: 'staff-a2',
+      userId: null,
+      items: [],
+    });
+    await expect(
+      service.findOne('pos-a2', Role.STAFF, 'staff-a1', 'branch-a'),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 4. STAFF trying to cancel/modify another staff's POS order -> 403
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'pos-a2',
+      branchId: 'branch-a',
+      staffId: 'staff-a2',
+      status: OrderStatus.DELIVERED,
+      paymentMethod: PaymentMethod.CASH,
+      paymentStatus: PaymentStatus.PAID,
+      items: [],
+    });
+    await expect(
+      service.updateStatus(
+        'pos-a2',
+        { status: OrderStatus.CANCELLED },
+        Role.STAFF,
+        'staff-a1',
+        'branch-a',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 5. STAFF cancelling own POS order -> allowed & restores batch stock
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'pos-a1',
+      branchId: 'branch-a',
+      staffId: 'staff-a1',
+      status: OrderStatus.DELIVERED,
+      paymentMethod: PaymentMethod.CASH,
+      paymentStatus: PaymentStatus.PAID,
+      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 2, unitPrice: 30000 }],
+    });
+    txMock.inventoryBatch.update.mockResolvedValue({});
+    txMock.product.update.mockResolvedValue({});
+    txMock.order.update.mockResolvedValueOnce({
+      id: 'pos-a1',
+      branchId: 'branch-a',
+      staffId: 'staff-a1',
+      staff: { id: 'staff-a1', fullName: 'Nguyễn An', email: 'an@cobi.vn' },
+      status: OrderStatus.CANCELLED,
+      paymentMethod: PaymentMethod.CASH,
+      paymentStatus: PaymentStatus.REFUNDED,
+      totalAmount: 60000,
+      items: [{ id: 'oi-1', productId: 'prod-1', batchId: 'batch-1', quantity: 2, unitPrice: 30000 }],
+    });
+
+    const cancelledOwn: any = await service.updateStatus(
+      'pos-a1',
+      { status: OrderStatus.CANCELLED },
+      Role.STAFF,
+      'staff-a1',
+      'branch-a',
+    );
+    expect(cancelledOwn.status).toBe(OrderStatus.CANCELLED);
+    expect(cancelledOwn.staffName).toBe('Nguyễn An');
+    expect(txMock.inventoryBatch.update).toHaveBeenCalledWith({
+      where: { id: 'batch-1' },
+      data: { quantity: { increment: 2 } },
+    });
+  });
 });

@@ -29,9 +29,10 @@
     },
     {
       "parameters": {
-        "chatId": "YOUR_MANAGER_TELEGRAM_CHAT_ID",
-        "text": "={{ (() => {\n  const payload = $('Webhook Staff Stock Report').item.json.body ?? $('Webhook Staff Stock Report').item.json;\n  const items = Array.isArray(payload.items) ? payload.items : [];\n  const lines = items.map((it) => `• ${it.name} (${it.sku || 'N/A'}): còn ${it.remainingQty}, đề xuất nhập ${it.restockQty || 0}${it.note ? ' — ' + it.note : ''}`);\n  return [\n    `📋 <b>BÁO CÁO TỒN KHO CHI NHÁNH</b>`,\n    `🏪 Chi nhánh: <b>${payload.branch?.name || 'N/A'}</b> (${payload.branch?.region || ''})`,\n    `👤 Nhân viên: ${payload.staff?.fullName || 'N/A'} (${payload.staff?.phone || payload.staff?.email || 'N/A'})`,\n    `🕒 Thời gian: ${payload.createdAtFormatted || payload.createdAt || ''}`,\n    `📦 Chi tiết tồn kho:`,\n    ...lines,\n    payload.note ? `📝 Ghi chú: ${payload.note}` : ''\n  ].filter(Boolean).join('\\n');\n})() }}",
+        "chatId": "7873467744",
+        "text": "={{ (() => {\n  const payload = $('Webhook Staff Stock Report').item.json.body ?? $('Webhook Staff Stock Report').item.json;\n  const items = Array.isArray(payload.items) ? payload.items : [];\n  const lines = items.map((it) => `• ${it.name || it.productId} (${it.sku || 'N/A'}): còn ${it.remainingQty ?? 0}, đề xuất nhập ${it.restockQty ?? 0}${it.note ? ' — ' + it.note : ''}`);\n  return [\n    `📋 <b>BÁO CÁO TỒN KHO CHI NHÁNH</b>`,\n    `🏪 Chi nhánh: <b>${payload.branch?.name || 'N/A'}</b>${payload.branch?.region ? ' (' + payload.branch.region + ')' : ''}`,\n    `👤 Nhân viên: ${payload.staff?.fullName || 'N/A'} (${payload.staff?.phone || payload.staff?.email || 'N/A'})`,\n    `🕒 Thời gian: ${payload.createdAtFormatted || payload.createdAt || ''}`,\n    `📦 Chi tiết tồn kho:`,\n    ...(lines.length ? lines : ['• Không có dữ liệu sản phẩm']),\n    payload.note ? `📝 Ghi chú: ${payload.note}` : ''\n  ].filter(Boolean).join('\\n');\n})() }}",
         "additionalFields": {
+          "appendAttribution": false,
           "parse_mode": "HTML"
         }
       },
@@ -42,7 +43,13 @@
       "position": [540, 380],
       "retryOnFail": true,
       "maxTries": 3,
-      "onError": "continueRegularOutput"
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "5XLxMDZDDHFmHvCF",
+          "name": "Telegram account"
+        }
+      }
     }
   ],
   "connections": {
@@ -58,7 +65,7 @@
       ]
     }
   },
-  "active": false,
+  "active": true,
   "settings": {
     "executionOrder": "v1"
   },

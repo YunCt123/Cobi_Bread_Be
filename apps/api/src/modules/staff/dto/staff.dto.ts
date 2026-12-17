@@ -14,7 +14,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { StockReportStatus } from '@prisma/client';
+import { OrderStatus, StockReportStatus } from '@prisma/client';
 
 export class StaffSalesReportQueryDto {
   @ApiPropertyOptional({
@@ -56,6 +56,41 @@ export class StaffSalesReportQueryDto {
   @IsOptional()
   @IsString()
   branchId?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Lọc theo nhân viên bán POS (chỉ ADMIN / BRANCH_MANAGER; STAFF tự khóa theo chính mình)',
+  })
+  @IsOptional()
+  @IsString()
+  staffId?: string;
+}
+
+export class QueryPosOrdersDto extends StaffSalesReportQueryDto {
+  @ApiPropertyOptional({ enum: OrderStatus })
+  @IsOptional()
+  @IsEnum(OrderStatus)
+  status?: OrderStatus;
+
+  @ApiPropertyOptional({ description: 'Tìm theo mã đơn POS, tên/SĐT khách tại quầy' })
+  @IsOptional()
+  @IsString()
+  search?: string;
+
+  @ApiPropertyOptional({ default: 1 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number = 1;
+
+  @ApiPropertyOptional({ default: 20 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(100)
+  limit?: number = 20;
 }
 
 export class StockReportItemInputDto {

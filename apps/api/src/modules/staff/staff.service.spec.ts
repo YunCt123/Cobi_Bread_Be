@@ -16,7 +16,10 @@ import { StaffService } from './staff.service.js';
 describe('StaffService (Phase 2: Sales Report & Stock Reports)', () => {
   let service: StaffService;
   let prismaMock: {
-    order: { findMany: ReturnType<typeof vi.fn> };
+    order: {
+      count: ReturnType<typeof vi.fn>;
+      findMany: ReturnType<typeof vi.fn>;
+    };
     branch: { findUnique: ReturnType<typeof vi.fn> };
     user: { findUnique: ReturnType<typeof vi.fn> };
     product: { findMany: ReturnType<typeof vi.fn> };
@@ -30,6 +33,7 @@ describe('StaffService (Phase 2: Sales Report & Stock Reports)', () => {
   };
   let ordersServiceMock: {
     createPosOrder: ReturnType<typeof vi.fn>;
+    updateStatus: ReturnType<typeof vi.fn>;
   };
   let n8nMock: {
     emit: ReturnType<typeof vi.fn>;
@@ -37,7 +41,10 @@ describe('StaffService (Phase 2: Sales Report & Stock Reports)', () => {
 
   beforeEach(() => {
     prismaMock = {
-      order: { findMany: vi.fn() },
+      order: {
+        count: vi.fn(),
+        findMany: vi.fn(),
+      },
       branch: { findUnique: vi.fn() },
       user: { findUnique: vi.fn() },
       product: { findMany: vi.fn() },
@@ -51,6 +58,7 @@ describe('StaffService (Phase 2: Sales Report & Stock Reports)', () => {
     };
     ordersServiceMock = {
       createPosOrder: vi.fn(),
+      updateStatus: vi.fn(),
     };
     n8nMock = {
       emit: vi.fn().mockResolvedValue(undefined),
@@ -317,5 +325,169 @@ describe('StaffService (Phase 2: Sales Report & Stock Reports)', () => {
     );
     expect(updated.status).toBe(StockReportStatus.READ);
     expect(updated.readById).toBe('mgr-a');
+  });
+
+  it('Mục 2: STAFF sales report & POS order list only return own orders with staffName; Manager sees all staff & filters by staffId', async () => {
+    // 1. STAFF calling getSalesReport with another staffId -> 403
+    await expect(
+      service.getSalesReport(
+        { date: '2026-12-17', staffId: 'staff-other' },
+        Role.STAFF,
+        'branch-a',
+        'staff-me',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // 2. STAFF calling getSalesReport scopes strictly to staffId: 'staff-me'
+    prismaMock.order.findMany.mockResolvedValueOnce([
+      {
+        id: 'pos-me-1',
+        orderCode: 'POS-20261217-1001',
+        branchId: 'branch-a',
+        staffId: 'staff-me',
+        staff: { id: 'staff-me', fullName: 'Nguyễn Lan', email: 'lan@cobi.vn' },
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.CASH,
+        paymentStatus: 'PAID',
+        totalAmount: 60000,
+        createdAt: new Date('2026-12-17T08:00:00.000Z'),
+        items: [
+          {
+            productId: 'prod-1',
+            quantity: 2,
+            unitPrice: 30000,
+            product: { id: 'prod-1', sku: 'CB-01', name: 'Bánh Mì Kem', nameEn: null },
+          },
+        ],
+      },
+    ]);
+
+    const staffReport = await service.getSalesReport(
+      { date: '2026-12-17' },
+      Role.STAFF,
+      'branch-a',
+      'staff-me',
+    );
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          staffId: 'staff-me',
+        }),
+      }),
+    );
+    expect(staffReport.orders[0].staffName).toBe('Nguyễn Lan');
+    expect(staffReport.staffBreakdown).toEqual([
+      expect.objectContaining({
+        staffId: 'staff-me',
+        staffName: 'Nguyễn Lan',
+        totalOrders: 1,
+        totalRevenue: 60000,
+      }),
+    ]);
+
+    // 3. STAFF calling listPosOrders only sees own orders, blocked on another staffId
+    await expect(
+      service.listPosOrders(
+        { staffId: 'staff-other' },
+        Role.STAFF,
+        'staff-me',
+        'branch-a',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    prismaMock.order.count.mockResolvedValueOnce(1);
+    prismaMock.order.findMany.mockResolvedValueOnce([
+      {
+        id: 'pos-me-1',
+        orderCode: 'POS-20261217-1001',
+        staffId: 'staff-me',
+        staff: { id: 'staff-me', fullName: 'Nguyễn Lan', email: 'lan@cobi.vn' },
+        items: [{ productId: 'prod-1', quantity: 2, unitPrice: 30000 }],
+      },
+    ]);
+    const ownList = await service.listPosOrders(
+      {},
+      Role.STAFF,
+      'staff-me',
+      'branch-a',
+    );
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          staffId: 'staff-me',
+        }),
+      }),
+    );
+    expect(ownList.data[0].staffName).toBe('Nguyễn Lan');
+
+    // 4. BRANCH_MANAGER calling listPosOrders can filter by specific staffId
+    prismaMock.order.count.mockResolvedValueOnce(1);
+    prismaMock.order.findMany.mockResolvedValueOnce([
+      {
+        id: 'pos-other-1',
+        orderCode: 'POS-20261217-1002',
+        staffId: 'staff-other',
+        staff: { id: 'staff-other', fullName: 'Trần Hùng', email: 'hung@cobi.vn' },
+        items: [{ productId: 'prod-1', quantity: 1, unitPrice: 30000 }],
+      },
+    ]);
+    const mgrList = await service.listPosOrders(
+      { staffId: 'staff-other' },
+      Role.BRANCH_MANAGER,
+      'mgr-a',
+      'branch-a',
+    );
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          staffId: 'staff-other',
+        }),
+      }),
+    );
+    expect(mgrList.data[0].staffName).toBe('Trần Hùng');
+  });
+
+  it('Mục 2: STAFF in same branch can view each other stock reports (read-only) but cannot mark as read (403)', async () => {
+    prismaMock.stockReport.count.mockResolvedValueOnce(2);
+    prismaMock.stockReport.findMany.mockResolvedValueOnce([
+      {
+        id: 'rep-1',
+        branchId: 'branch-a',
+        staffId: 'staff-1',
+        staff: { id: 'staff-1', fullName: 'Nguyễn Lan', email: 'lan@cobi.vn', phone: '0901' },
+        status: StockReportStatus.NEW,
+      },
+      {
+        id: 'rep-2',
+        branchId: 'branch-a',
+        staffId: 'staff-2',
+        staff: { id: 'staff-2', fullName: 'Trần Hùng', email: 'hung@cobi.vn', phone: '0902' },
+        status: StockReportStatus.READ,
+      },
+    ]);
+
+    const sharedReports = await service.listStockReports(
+      {},
+      Role.STAFF,
+      'branch-a',
+    );
+
+    // Filtered by branchId ONLY (NOT staffId) -> all staff in branch share read access
+    expect(prismaMock.stockReport.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { branchId: 'branch-a' },
+      }),
+    );
+    expect(sharedReports.data).toHaveLength(2);
+    expect(sharedReports.data[0].staffName).toBe('Nguyễn Lan');
+    expect(sharedReports.data[1].staffName).toBe('Trần Hùng');
+
+    // STAFF cannot mark stock report as read -> 403
+    await expect(
+      service.markStockReportAsRead('rep-2', Role.STAFF, 'staff-1', 'branch-a'),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

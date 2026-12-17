@@ -84,7 +84,7 @@ export class OrdersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER / STAFF chỉ xem đơn thuộc đúng chi nhánh mình, kèm currentBranchRemainingQty)',
+      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER xem chi nhánh mình & lọc theo staffId; STAFF chỉ xem đơn POS của chính mình, kèm staffName)',
   })
   async findAll(
     @Query() query: QueryOrdersDto,
@@ -94,6 +94,7 @@ export class OrdersController {
       query,
       user.role as Role,
       user.branchId,
+      user.userId,
     );
   }
 

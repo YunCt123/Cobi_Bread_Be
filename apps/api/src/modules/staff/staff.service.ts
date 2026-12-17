@@ -17,6 +17,7 @@ import { OrdersService } from '../orders/orders.service.js';
 import { CreatePosOrderDto } from '../orders/dto/create-pos-order.dto.js';
 import {
   CreateStockReportDto,
+  QueryPosOrdersDto,
   QueryStockReportsDto,
   StaffSalesReportQueryDto,
 } from './dto/staff.dto.js';
@@ -83,10 +84,175 @@ export class StaffService {
     return this.ordersService.createPosOrder(dto, staffUserId, staffBranchId);
   }
 
+  async listPosOrders(
+    query: QueryPosOrdersDto,
+    userRole: Role,
+    userId: string,
+    userBranchId?: string | null,
+  ) {
+    let targetBranchId: string | undefined;
+
+    if (userRole === Role.STAFF || userRole === Role.BRANCH_MANAGER) {
+      if (!userBranchId) {
+        throw new ForbiddenException(
+          userRole === Role.STAFF
+            ? 'Nhân viên chưa được gán vào chi nhánh nào'
+            : 'Quản lý chưa được gán vào chi nhánh nào',
+        );
+      }
+      if (query.branchId && query.branchId.trim() !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền xem đơn POS thuộc chi nhánh của mình',
+        );
+      }
+      targetBranchId = userBranchId;
+    } else if (query.branchId?.trim()) {
+      targetBranchId = query.branchId.trim();
+    }
+
+    let staffFilter: Prisma.OrderWhereInput['staffId'] = { not: null };
+    if (userRole === Role.STAFF) {
+      if (query.staffId && query.staffId.trim() !== userId) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem đơn POS của chính mình',
+        );
+      }
+      staffFilter = userId;
+    } else if (query.staffId?.trim()) {
+      staffFilter = query.staffId.trim();
+    }
+
+    const where: Prisma.OrderWhereInput = {
+      staffId: staffFilter,
+      ...(targetBranchId ? { branchId: targetBranchId } : {}),
+      ...(query.status ? { status: query.status } : {}),
+    };
+
+    if (query.date || query.from || query.to) {
+      const { startUtc, endUtc } = parseVietnamDayRange(query);
+      where.createdAt = { gte: startUtc, lte: endUtc };
+    }
+
+    const search = query.search?.trim();
+    if (search) {
+      where.OR = [
+        { orderCode: { contains: search, mode: 'insensitive' } },
+        { staff: { fullName: { contains: search, mode: 'insensitive' } } },
+        {
+          shippingAddress: {
+            path: ['recipientName'],
+            string_contains: search,
+          },
+        },
+        {
+          shippingAddress: {
+            path: ['phone'],
+            string_contains: search,
+          },
+        },
+      ];
+    }
+
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query.limit ?? 20));
+    const skip = (page - 1) * limit;
+
+    const [total, orders] = await Promise.all([
+      this.prisma.order.count({ where }),
+      this.prisma.order.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          items: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  sku: true,
+                  name: true,
+                  nameEn: true,
+                  price: true,
+                  storageType: true,
+                },
+              },
+              batch: {
+                select: {
+                  id: true,
+                  batchCode: true,
+                  expiresAt: true,
+                },
+              },
+            },
+          },
+          branch: {
+            select: {
+              id: true,
+              name: true,
+              nameEn: true,
+              region: true,
+              address: true,
+            },
+          },
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
+        },
+      }),
+    ]);
+
+    const data = orders.map((order) => {
+      const items = (order.items ?? []).map((it) => ({
+        ...it,
+        lineTotal: it.quantity * it.unitPrice,
+      }));
+      const subtotal = items.reduce((sum, it) => sum + it.lineTotal, 0);
+      const totalItems = items.reduce((sum, it) => sum + it.quantity, 0);
+      return {
+        ...order,
+        staffName: order.staff?.fullName ?? null,
+        subtotal,
+        totalItems,
+        items,
+      };
+    });
+
+    return {
+      data,
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+      },
+    };
+  }
+
+  async cancelPosOrder(
+    id: string,
+    userRole: Role,
+    userId: string,
+    userBranchId?: string | null,
+  ) {
+    return this.ordersService.updateStatus(
+      id,
+      { status: OrderStatus.CANCELLED },
+      userRole,
+      userId,
+      userBranchId,
+    );
+  }
+
   async getSalesReport(
     query: StaffSalesReportQueryDto,
     userRole: Role,
     userBranchId?: string | null,
+    userId?: string | null,
   ) {
     let targetBranchId: string | undefined;
 
@@ -108,10 +274,24 @@ export class StaffService {
       targetBranchId = query.branchId.trim();
     }
 
+    let staffFilter: Prisma.OrderWhereInput['staffId'] = { not: null };
+    if (userRole === Role.STAFF) {
+      if (query.staffId && userId && query.staffId.trim() !== userId) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem báo cáo bán hàng của chính mình',
+        );
+      }
+      if (userId) {
+        staffFilter = userId;
+      }
+    } else if (query.staffId?.trim()) {
+      staffFilter = query.staffId.trim();
+    }
+
     const { fromKey, toKey, startUtc, endUtc } = parseVietnamDayRange(query);
 
     const where: Prisma.OrderWhereInput = {
-      staffId: { not: null },
+      staffId: staffFilter,
       status: { not: OrderStatus.CANCELLED },
       createdAt: { gte: startUtc, lte: endUtc },
       ...(targetBranchId ? { branchId: targetBranchId } : {}),
@@ -120,6 +300,13 @@ export class StaffService {
     const orders = await this.prisma.order.findMany({
       where,
       include: {
+        staff: {
+          select: {
+            id: true,
+            fullName: true,
+            email: true,
+          },
+        },
         items: {
           include: {
             product: {
@@ -148,6 +335,17 @@ export class StaffService {
       }
     >();
 
+    const staffBreakdownMap = new Map<
+      string,
+      {
+        staffId: string;
+        staffName: string;
+        totalOrders: number;
+        totalRevenue: number;
+        totalItemsSold: number;
+      }
+    >();
+
     const paymentBreakdown: Record<
       string,
       { orders: number; revenue: number }
@@ -169,9 +367,11 @@ export class StaffService {
       pmBucket.revenue += order.totalAmount;
       paymentBreakdown[order.paymentMethod] = pmBucket;
 
+      let orderItemsCount = 0;
       for (const item of order.items ?? []) {
         const lineRevenue = item.quantity * item.unitPrice;
         totalItemsSold += item.quantity;
+        orderItemsCount += item.quantity;
 
         const existing = productMap.get(item.productId);
         if (existing) {
@@ -188,6 +388,24 @@ export class StaffService {
           });
         }
       }
+
+      if (order.staffId) {
+        const staffName = order.staff?.fullName ?? order.staffId;
+        const staffEntry = staffBreakdownMap.get(order.staffId);
+        if (staffEntry) {
+          staffEntry.totalOrders += 1;
+          staffEntry.totalRevenue += order.totalAmount;
+          staffEntry.totalItemsSold += orderItemsCount;
+        } else {
+          staffBreakdownMap.set(order.staffId, {
+            staffId: order.staffId,
+            staffName,
+            totalOrders: 1,
+            totalRevenue: order.totalAmount,
+            totalItemsSold: orderItemsCount,
+          });
+        }
+      }
     }
 
     const productsSold = Array.from(productMap.values()).sort(
@@ -197,8 +415,16 @@ export class StaffService {
         a.productId.localeCompare(b.productId),
     );
 
+    const staffBreakdown = Array.from(staffBreakdownMap.values()).sort(
+      (a, b) =>
+        b.totalRevenue - a.totalRevenue ||
+        b.totalOrders - a.totalOrders ||
+        a.staffId.localeCompare(b.staffId),
+    );
+
     return {
       branchId: targetBranchId ?? null,
+      staffId: typeof staffFilter === 'string' ? staffFilter : null,
       range: {
         from: fromKey,
         to: toKey,
@@ -210,6 +436,18 @@ export class StaffService {
         paymentMethodBreakdown: paymentBreakdown,
       },
       productsSold,
+      staffBreakdown,
+      orders: orders.map((order) => ({
+        id: order.id,
+        orderCode: order.orderCode,
+        status: order.status,
+        paymentMethod: order.paymentMethod,
+        paymentStatus: order.paymentStatus,
+        totalAmount: order.totalAmount,
+        createdAt: order.createdAt,
+        staffId: order.staffId,
+        staffName: order.staff?.fullName ?? null,
+      })),
     };
   }
 
@@ -373,7 +611,10 @@ export class StaffService {
     ]);
 
     return {
-      data,
+      data: data.map((report) => ({
+        ...report,
+        staffName: report.staff?.fullName ?? null,
+      })),
       meta: {
         total,
         page,
@@ -389,6 +630,11 @@ export class StaffService {
     userId: string,
     userBranchId?: string | null,
   ) {
+    if (userRole === Role.STAFF) {
+      throw new ForbiddenException(
+        'Nhân viên chỉ được xem báo cáo tồn kho, không có quyền chỉnh sửa hoặc đánh dấu đã đọc',
+      );
+    }
     const existing = await this.prisma.stockReport.findUnique({
       where: { id },
     });

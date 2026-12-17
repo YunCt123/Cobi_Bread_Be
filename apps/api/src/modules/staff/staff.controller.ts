@@ -22,6 +22,7 @@ import { RolesGuard } from '../../common/guards/roles.guard.js';
 import { CreatePosOrderDto } from '../orders/dto/create-pos-order.dto.js';
 import {
   CreateStockReportDto,
+  QueryPosOrdersDto,
   QueryStockReportsDto,
   StaffSalesReportQueryDto,
 } from './dto/staff.dto.js';
@@ -48,12 +49,50 @@ export class StaffController {
     return this.staffService.createPosOrder(dto, user.userId, user.branchId);
   }
 
+  @Get('pos-orders')
+  @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
+  @Roles(Role.STAFF, Role.BRANCH_MANAGER, Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Danh sách đơn POS kèm staffName (STAFF chỉ thấy đơn của chính mình; ADMIN/BRANCH_MANAGER xem mọi nhân viên trong chi nhánh & lọc được theo staffId)',
+  })
+  async listPosOrders(
+    @Query() query: QueryPosOrdersDto,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.staffService.listPosOrders(
+      query,
+      user.role as Role,
+      user.userId,
+      user.branchId,
+    );
+  }
+
+  @Patch('pos-orders/:id/cancel')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.BRANCH_MANAGER, Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Hủy đơn POS (STAFF chỉ được hủy đơn của chính mình, 403 nếu là đơn nhân viên khác; BRANCH_MANAGER/ADMIN hủy theo phạm vi chi nhánh)',
+  })
+  async cancelPosOrder(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.staffService.cancelPosOrder(
+      id,
+      user.role as Role,
+      user.userId,
+      user.branchId,
+    );
+  }
+
   @Get('reports/sales')
   @UseGuards(JwtAuthGuard, RolesGuard, BranchScopeGuard)
   @Roles(Role.STAFF, Role.BRANCH_MANAGER, Role.ADMIN)
   @ApiOperation({
     summary:
-      'Báo cáo tổng hợp bán tại quầy (POS) theo ngày/khoảng ngày (STAFF/BRANCH_MANAGER chỉ thấy chi nhánh mình)',
+      'Báo cáo tổng hợp bán tại quầy (POS) theo ngày/khoảng ngày (STAFF chỉ thấy doanh số của chính mình; BRANCH_MANAGER/ADMIN xem cả chi nhánh & lọc theo staffId)',
   })
   async getSalesReport(
     @Query() query: StaffSalesReportQueryDto,
@@ -63,6 +102,7 @@ export class StaffController {
       query,
       user.role as Role,
       user.branchId,
+      user.userId,
     );
   }
 
