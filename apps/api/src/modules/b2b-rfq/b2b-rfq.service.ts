@@ -346,6 +346,13 @@ export class B2bRfqService {
 
     const statusCounts: Record<string, number> = {
       ALL: statusGroupRows.reduce((sum, g) => sum + g._count._all, 0),
+      [B2bRfqStatus.NEW]: 0,
+      [B2bRfqStatus.CONTACTED]: 0,
+      [B2bRfqStatus.QUOTED]: 0,
+      [B2bRfqStatus.WON]: 0,
+      [B2bRfqStatus.COMPLETED]: 0,
+      [B2bRfqStatus.LOST]: 0,
+      [B2bRfqStatus.CANCELLED]: 0,
     };
     for (const row of statusGroupRows) {
       statusCounts[row.status] = row._count._all;

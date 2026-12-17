@@ -9,7 +9,11 @@ import { B2bRfqStatus, BusinessType, Role } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { B2bRfqService } from './b2b-rfq.service.js';
-import { CreateB2bRfqDto, UpdateB2bRfqStatusDto } from './dto/b2b-rfq.dto.js';
+import {
+  CreateB2bRfqDto,
+  QueryB2bRfqDto,
+  UpdateB2bRfqStatusDto,
+} from './dto/b2b-rfq.dto.js';
 
 describe('B2bRfqService & DTO Contract', () => {
   let service: B2bRfqService;
@@ -299,7 +303,16 @@ describe('B2bRfqService & DTO Contract', () => {
       page: 1,
       limit: 10,
       totalPages: 1,
-      statusCounts: { ALL: 0 },
+      statusCounts: {
+        ALL: 0,
+        NEW: 0,
+        CONTACTED: 0,
+        QUOTED: 0,
+        WON: 0,
+        COMPLETED: 0,
+        LOST: 0,
+        CANCELLED: 0,
+      },
     });
   });
 
@@ -566,5 +579,69 @@ describe('B2bRfqService & DTO Contract', () => {
       role: Role.STAFF,
     });
     await expect(service.approveRfq('rfq-1')).rejects.toThrow(ConflictException);
+  });
+
+  it('Mục 5: COMPLETED status should pass DTO validation, filter in findAll, appear in statusCounts, and not trigger WON provisioning', async () => {
+    const pipe = new ValidationPipe({ whitelist: true, transform: true });
+
+    const validatedUpdate = (await pipe.transform(
+      { status: 'COMPLETED', adminNote: 'Đã hoàn tất hợp đồng giao hàng' },
+      { type: 'body', metatype: UpdateB2bRfqStatusDto },
+    )) as UpdateB2bRfqStatusDto;
+    expect(validatedUpdate.status).toBe(B2bRfqStatus.COMPLETED);
+
+    const validatedQuery = (await pipe.transform(
+      { status: 'COMPLETED', page: 1, limit: 20 },
+      { type: 'query', metatype: QueryB2bRfqDto },
+    )) as QueryB2bRfqDto;
+    expect(validatedQuery.status).toBe(B2bRfqStatus.COMPLETED);
+
+    // Filter & statusCounts in findAll
+    prismaMock.b2bRfq.findMany.mockResolvedValueOnce([
+      { ...sampleRfq, status: B2bRfqStatus.COMPLETED },
+    ]);
+    prismaMock.b2bRfq.count.mockResolvedValueOnce(1);
+    prismaMock.b2bRfq.groupBy.mockResolvedValueOnce([
+      { status: B2bRfqStatus.WON, _count: { _all: 2 } },
+      { status: B2bRfqStatus.COMPLETED, _count: { _all: 3 } },
+    ]);
+
+    const listRes = await service.findAll({
+      status: B2bRfqStatus.COMPLETED,
+      page: 1,
+      limit: 20,
+    });
+    expect(prismaMock.b2bRfq.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { status: B2bRfqStatus.COMPLETED },
+      }),
+    );
+    expect(listRes.meta.statusCounts).toEqual(
+      expect.objectContaining({
+        ALL: 5,
+        WON: 2,
+        COMPLETED: 3,
+      }),
+    );
+
+    // updateStatus -> COMPLETED does NOT alter WON provisioning logic
+    prismaMock.b2bRfq.findUnique.mockResolvedValueOnce({
+      ...sampleRfq,
+      status: B2bRfqStatus.WON,
+    });
+    prismaMock.b2bRfq.update.mockResolvedValueOnce({
+      ...sampleRfq,
+      status: B2bRfqStatus.COMPLETED,
+      adminNote: 'Hoàn tất',
+    });
+
+    const completed = await service.updateStatus('rfq-1', {
+      status: B2bRfqStatus.COMPLETED,
+      adminNote: 'Hoàn tất',
+    });
+    expect(completed.status).toBe(B2bRfqStatus.COMPLETED);
+    expect(prismaMock.user.create).not.toHaveBeenCalled();
+    expect(prismaMock.user.update).not.toHaveBeenCalled();
+    expect(n8nMock.emit).not.toHaveBeenCalled();
   });
 });

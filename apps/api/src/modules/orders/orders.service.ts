@@ -23,23 +23,15 @@ import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
 import {
+  buildOrderCreatedWebhookPayload,
+  buildWebhookItemsFromOrderItems,
+  formatVietnamDateTime,
+} from './order-notification.helper.js';
+import {
   calculateOrderTotalAmount,
   calculateShippingFee,
   resolveOrderBreakdown,
 } from './shipping-fee.helper.js';
-
-function formatVietnamDateTime(date: Date): string {
-  return new Intl.DateTimeFormat('vi-VN', {
-    timeZone: 'Asia/Ho_Chi_Minh',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(date);
-}
 
 @Injectable()
 export class OrdersService {
@@ -344,60 +336,21 @@ export class OrdersService {
       });
     });
 
-    const hasFreshItems = webhookItems.some(
-      (item) => item.storageType === StorageType.FRESH,
-    );
-    const hasFrozenItems = webhookItems.some(
-      (item) => item.storageType === StorageType.FROZEN,
-    );
-    const totalItems = webhookItems.reduce((sum, it) => sum + it.quantity, 0);
-
-    const shipping = (createdOrder.shippingAddress ?? {}) as Record<
-      string,
-      unknown
-    >;
-    const customerName = String(
-      shipping.recipientName ?? shipping.fullName ?? shipping.name ?? '',
-    );
-    const customerPhone = String(shipping.phone ?? shipping.phoneNumber ?? '');
-    const createdAtDate =
-      createdOrder.createdAt instanceof Date
-        ? createdOrder.createdAt
-        : new Date(createdOrder.createdAt ?? Date.now());
-
-    await this.n8nService.emit('order-created', {
-      event: 'order-created',
-      orderId: createdOrder.id,
-      orderCode: createdOrder.orderCode,
-      createdAt: createdAtDate.toISOString(),
-      createdAtFormatted: formatVietnamDateTime(createdAtDate),
-      customerName,
-      customerEmail: createdOrder.customerEmail ?? dto.customerEmail.trim(),
-      customerPhone,
-      shippingAddress: createdOrder.shippingAddress,
-      branchId: createdOrder.branchId,
-      branch: createdOrder.branch
-        ? {
-            id: createdOrder.branch.id,
-            name: createdOrder.branch.name,
-            region: createdOrder.branch.region,
-            address: createdOrder.branch.address,
-          }
-        : null,
-      status: createdOrder.status,
-      paymentMethod: createdOrder.paymentMethod,
-      paymentStatus: createdOrder.paymentStatus,
-      deliveryType: createdOrder.deliveryType,
-      items: webhookItems,
-      totalItems,
-      subtotal,
-      discountAmount,
-      shippingFee,
-      totalAmount: createdOrder.totalAmount,
-      note: createdOrder.note ?? null,
-      hasFreshItems,
-      hasFrozenItems,
-    });
+    // Chỉ bắn webhook order-created ngay khi tạo đối với đơn COD / CASH.
+    // Đơn BANK_TRANSFER (VNPAY / chuyển khoản) chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
+    if (createdOrder.paymentMethod !== PaymentMethod.BANK_TRANSFER) {
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: createdOrder,
+          items: webhookItems,
+          subtotal,
+          discountAmount,
+          shippingFee,
+          fallbackCustomerEmail: dto.customerEmail.trim(),
+        }),
+      );
+    }
 
     this.realtimeService.emitOrderCreated({
       orderId: createdOrder.id,
@@ -438,7 +391,18 @@ export class OrdersService {
       );
     }
 
-    let deductedProductIds: string[] = [];
+    let posWebhookItems: Array<{
+      productId: string;
+      name: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      storageType: StorageType;
+      remainingBranchStock: number;
+    }> = [];
+    let posSubtotal = 0;
+    let posDiscountAmount = 0;
+    let posShippingFee = 0;
 
     const createdOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
@@ -459,18 +423,18 @@ export class OrdersService {
         dto.items,
         now,
       );
-      deductedProductIds = fefoResult.webhookItems.map((it) => it.productId);
+      posWebhookItems = fefoResult.webhookItems;
 
-      const subtotal = fefoResult.subtotal;
-      const discountAmount = Math.min(
+      posSubtotal = fefoResult.subtotal;
+      posDiscountAmount = Math.min(
         Math.max(0, dto.discountAmount ?? 0),
-        subtotal,
+        posSubtotal,
       );
-      const shippingFee = calculateShippingFee(DeliveryType.PICKUP);
+      posShippingFee = calculateShippingFee(DeliveryType.PICKUP);
       const totalAmount = calculateOrderTotalAmount(
-        subtotal,
-        discountAmount,
-        shippingFee,
+        posSubtotal,
+        posDiscountAmount,
+        posShippingFee,
       );
 
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
@@ -489,8 +453,8 @@ export class OrdersService {
           paidAt: now,
           deliveryType: DeliveryType.PICKUP,
           customerEmail: null,
-          discountAmount,
-          shippingFee,
+          discountAmount: posDiscountAmount,
+          shippingFee: posShippingFee,
           totalAmount,
           shippingAddress: {
             type: 'POS',
@@ -546,6 +510,22 @@ export class OrdersService {
       });
     });
 
+    if (
+      createdOrder.paymentMethod === PaymentMethod.CASH ||
+      createdOrder.paymentStatus === PaymentStatus.PAID
+    ) {
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: createdOrder,
+          items: posWebhookItems,
+          subtotal: posSubtotal,
+          discountAmount: posDiscountAmount,
+          shippingFee: posShippingFee,
+        }),
+      );
+    }
+
     this.realtimeService.emitOrderCreated({
       orderId: createdOrder.id,
       orderCode: createdOrder.orderCode,
@@ -555,7 +535,7 @@ export class OrdersService {
 
     this.realtimeService.emitInventoryUpdated({
       branchId: staffBranchId,
-      productIds: deductedProductIds,
+      productIds: posWebhookItems.map((it) => it.productId),
       action: 'pos_order_created',
     });
 
@@ -1081,6 +1061,15 @@ export class OrdersService {
       dto.status === OrderStatus.CANCELLED &&
       order.status !== OrderStatus.CANCELLED;
 
+    const isManualBankTransferPaidConfirm =
+      (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) &&
+      order.paymentMethod === PaymentMethod.BANK_TRANSFER &&
+      order.status !== OrderStatus.CANCELLED &&
+      (dto.status === OrderStatus.PAID ||
+        dto.paymentStatus === PaymentStatus.PAID);
+
+    let transitionedBankTransferToPaid = false;
+
     const updatedOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
 
@@ -1214,11 +1203,36 @@ export class OrdersService {
 
       // 3. Xử lý PaymentStatus tương ứng
       let paymentStatus = order.paymentStatus;
-      if (
+      let paidAtUpdate: Date | undefined;
+
+      if (isManualBankTransferPaidConfirm) {
+        // Kiểm tra & chuyển trạng thái UNPAID -> PAID nguyên tử trong transaction để chống bắn webhook trùng khi xác nhận 2 lần đồng thời
+        if (order.paymentStatus === PaymentStatus.UNPAID) {
+          const claim = await tx.order.updateMany({
+            where: {
+              id,
+              paymentStatus: PaymentStatus.UNPAID,
+              status: { not: OrderStatus.CANCELLED },
+            },
+            data: {
+              status: dto.status,
+              paymentStatus: PaymentStatus.PAID,
+              paidAt: order.paidAt ?? now,
+            },
+          });
+
+          if (claim.count > 0) {
+            transitionedBankTransferToPaid = true;
+            paymentStatus = PaymentStatus.PAID;
+            paidAtUpdate = order.paidAt ?? now;
+          }
+        }
+      } else if (
         dto.status === OrderStatus.DELIVERED &&
         order.paymentMethod === PaymentMethod.COD
       ) {
         paymentStatus = PaymentStatus.PAID;
+        paidAtUpdate = order.paidAt ?? now;
       } else if (
         dto.status === OrderStatus.CANCELLED &&
         order.paymentStatus === PaymentStatus.PAID
@@ -1231,6 +1245,7 @@ export class OrdersService {
         data: {
           status: dto.status,
           paymentStatus,
+          ...(paidAtUpdate ? { paidAt: paidAtUpdate } : {}),
         },
         include: {
           items: {
@@ -1253,28 +1268,92 @@ export class OrdersService {
     });
 
     const updatedRecord = updatedOrder as typeof updatedOrder & {
-      branch?: unknown;
-      user?: unknown;
+      branch?: {
+        id: string;
+        name: string;
+        region?: string | null;
+        address?: string | null;
+      } | null;
+      user?: {
+        id: string;
+        fullName?: string | null;
+        email?: string | null;
+        phone?: string | null;
+      } | null;
     };
     const breakdown = resolveOrderBreakdown(updatedOrder);
 
-    await this.n8nService.emit('order-status', {
-      event: 'order-status',
-      orderId: updatedOrder.id,
-      orderCode: updatedOrder.orderCode,
-      previousStatus: order.status,
-      status: updatedOrder.status,
-      paymentStatus: updatedOrder.paymentStatus,
-      subtotal: breakdown.subtotal,
-      discountAmount: breakdown.discountAmount,
-      shippingFee: breakdown.shippingFee,
-      totalAmount: updatedOrder.totalAmount,
-      customerEmail: updatedOrder.customerEmail ?? null,
-      shippingAddress: updatedOrder.shippingAddress,
-      customer: updatedRecord.user ?? null,
-      branch: updatedRecord.branch ?? null,
-      updatedAt: updatedOrder.updatedAt,
-    });
+    const isCancellingUnpaidBankTransfer =
+      updatedOrder.paymentMethod === PaymentMethod.BANK_TRANSFER &&
+      order.paymentStatus === PaymentStatus.UNPAID &&
+      updatedOrder.status === OrderStatus.CANCELLED;
+
+    // Đơn BANK_TRANSFER chuyển UNPAID -> PAID thủ công bởi admin/manager -> bắn order-created đúng 1 lần
+    if (transitionedBankTransferToPaid) {
+      const stockMap = new Map<string, number>();
+      const itemProductIds = Array.from(
+        new Set((updatedOrder.items ?? []).map((it) => it.productId)),
+      );
+      if (updatedOrder.branchId && itemProductIds.length > 0) {
+        const batches = await this.prisma.inventoryBatch.findMany({
+          where: {
+            branchId: updatedOrder.branchId,
+            productId: { in: itemProductIds },
+            status: BatchStatus.AVAILABLE,
+            quantity: { gt: 0 },
+            expiresAt: { gt: new Date() },
+          },
+          select: { productId: true, quantity: true },
+        });
+        for (const batch of batches) {
+          stockMap.set(
+            batch.productId,
+            (stockMap.get(batch.productId) ?? 0) + batch.quantity,
+          );
+        }
+      }
+
+      const webhookItems = buildWebhookItemsFromOrderItems(
+        updatedOrder.items ?? [],
+        stockMap,
+      );
+
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: {
+            ...updatedOrder,
+            branch: updatedRecord.branch ?? null,
+            user: updatedRecord.user ?? null,
+          },
+          items: webhookItems,
+          subtotal: breakdown.subtotal,
+          discountAmount: breakdown.discountAmount,
+          shippingFee: breakdown.shippingFee,
+        }),
+      );
+    }
+
+    // Đơn BANK_TRANSFER bị hủy khi chưa thanh toán -> không bắn bất kỳ thông báo nào
+    if (!isCancellingUnpaidBankTransfer) {
+      await this.n8nService.emit('order-status', {
+        event: 'order-status',
+        orderId: updatedOrder.id,
+        orderCode: updatedOrder.orderCode,
+        previousStatus: order.status,
+        status: updatedOrder.status,
+        paymentStatus: updatedOrder.paymentStatus,
+        subtotal: breakdown.subtotal,
+        discountAmount: breakdown.discountAmount,
+        shippingFee: breakdown.shippingFee,
+        totalAmount: updatedOrder.totalAmount,
+        customerEmail: updatedOrder.customerEmail ?? null,
+        shippingAddress: updatedOrder.shippingAddress,
+        customer: updatedRecord.user ?? null,
+        branch: updatedRecord.branch ?? null,
+        updatedAt: updatedOrder.updatedAt,
+      });
+    }
 
     this.realtimeService.emitOrderUpdated({
       orderId: updatedOrder.id,

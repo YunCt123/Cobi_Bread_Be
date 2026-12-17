@@ -42,6 +42,7 @@ describe('OrdersService', () => {
     order: {
       create: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
+      updateMany: ReturnType<typeof vi.fn>;
     };
   };
   let prismaMock: {
@@ -73,6 +74,7 @@ describe('OrdersService', () => {
       order: {
         create: vi.fn(),
         update: vi.fn(),
+        updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
     };
     prismaMock = {
@@ -162,7 +164,7 @@ describe('OrdersService', () => {
     ).rejects.toThrow(BadRequestException);
   });
 
-  it('createOrder should deduct AVAILABLE batches in FEFO order and emit rich Telegram + Gmail n8n payload', async () => {
+  it('createOrder (COD) should deduct AVAILABLE batches in FEFO order and emit rich Telegram + Gmail n8n payload immediately', async () => {
     txMock.branch.findUnique.mockResolvedValue({
       id: 'branch-q7',
       name: 'Cobi Bread Tower',
@@ -224,7 +226,7 @@ describe('OrdersService', () => {
       {
         branchId: 'branch-q7',
         items: [{ productId: 'prod-1', quantity: 5 }],
-        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentMethod: PaymentMethod.COD,
         deliveryType: DeliveryType.EXPRESS_NOW,
         customerEmail: 'khach@example.com',
         discountAmount: 15000,
@@ -266,7 +268,7 @@ describe('OrdersService', () => {
         customerName: 'Nguyễn Minh',
         customerEmail: 'khach@example.com',
         customerPhone: '0909888777',
-        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentMethod: PaymentMethod.COD,
         paymentStatus: PaymentStatus.UNPAID,
         totalItems: 5,
         subtotal: 150000,
@@ -305,6 +307,58 @@ describe('OrdersService', () => {
       productIds: ['prod-1'],
       action: 'order_created',
     });
+  });
+
+  it('createOrder (BANK_TRANSFER) should NOT emit order-created webhook while UNPAID', async () => {
+    txMock.branch.findUnique.mockResolvedValueOnce({
+      id: 'branch-q7',
+      name: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+      address: '69 Hoàng Văn Thái, Q7',
+      isActive: true,
+    });
+    txMock.product.findUnique.mockResolvedValueOnce({
+      id: 'prod-1',
+      name: 'Bánh Mì Kem Tươi',
+      price: 30000,
+      quantity: 20,
+      isActive: true,
+      storageType: StorageType.FRESH,
+    });
+    txMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { id: 'batch-1', quantity: 10, status: BatchStatus.AVAILABLE },
+    ]);
+    txMock.inventoryBatch.update.mockResolvedValue({});
+    txMock.product.update.mockResolvedValue({});
+    txMock.order.create.mockImplementationOnce(async ({ data }) => ({
+      id: 'order-bank-1',
+      createdAt: new Date('2026-12-17T10:00:00.000Z'),
+      ...data,
+      branch: {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái, Q7',
+      },
+      items: [],
+    }));
+
+    const order = await service.createOrder(
+      {
+        branchId: 'branch-q7',
+        items: [{ productId: 'prod-1', quantity: 2 }],
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        deliveryType: DeliveryType.EXPRESS_NOW,
+        customerEmail: 'khach@example.com',
+        shippingAddress: { recipientName: 'An', phone: '0909888777', address: 'Q7' },
+      },
+      'cust-1',
+    );
+
+    expect(order.paymentMethod).toBe(PaymentMethod.BANK_TRANSFER);
+    expect(order.paymentStatus).toBe(PaymentStatus.UNPAID);
+    expect(n8nMock.emit).not.toHaveBeenCalled();
+    expect(realtimeMock.emitOrderCreated).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -875,5 +929,151 @@ describe('OrdersService', () => {
       productIds: ['prod-1'],
       action: 'pos_order_created',
     });
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'order-created',
+      expect.objectContaining({
+        event: 'order-created',
+        paymentMethod: PaymentMethod.CASH,
+        paymentStatus: PaymentStatus.PAID,
+        shippingFee: 0,
+        totalAmount: 110000,
+      }),
+    );
+  });
+
+  it('updateStatus (Mục 1): manual PAID confirm on BANK_TRANSFER emits order-created once, repeat does not duplicate, and cancelling UNPAID BANK_TRANSFER emits nothing', async () => {
+    const unpaidBankOrder = {
+      id: 'order-bank-2',
+      orderCode: 'CB-20261217-1001',
+      userId: 'cust-1',
+      branchId: 'branch-q7',
+      status: OrderStatus.PENDING,
+      paymentMethod: PaymentMethod.BANK_TRANSFER,
+      paymentStatus: PaymentStatus.UNPAID,
+      deliveryType: DeliveryType.EXPRESS_NOW,
+      customerEmail: 'khach@cobibread.vn',
+      discountAmount: 0,
+      shippingFee: 25000,
+      totalAmount: 85000,
+      paidAt: null,
+      shippingAddress: {
+        recipientName: 'Trần An',
+        phone: '0909111222',
+        address: 'Q7',
+      },
+      createdAt: new Date('2026-12-17T08:00:00.000Z'),
+      items: [
+        {
+          id: 'oi-1',
+          productId: 'prod-1',
+          batchId: 'batch-1',
+          quantity: 2,
+          unitPrice: 30000,
+        },
+      ],
+    };
+
+    const paidBankOrderResponse = {
+      ...unpaidBankOrder,
+      status: OrderStatus.PAID,
+      paymentStatus: PaymentStatus.PAID,
+      paidAt: new Date('2026-12-17T08:05:00.000Z'),
+      branch: {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái',
+      },
+      user: {
+        id: 'cust-1',
+        fullName: 'Trần An',
+        email: 'khach@cobibread.vn',
+        phone: '0909111222',
+      },
+      items: [
+        {
+          id: 'oi-1',
+          productId: 'prod-1',
+          batchId: 'batch-1',
+          quantity: 2,
+          unitPrice: 30000,
+          product: {
+            id: 'prod-1',
+            name: 'Bánh Mì Kem Tươi',
+            storageType: StorageType.FRESH,
+          },
+        },
+      ],
+    };
+
+    // 1. Admin confirms PAID (UNPAID -> PAID) -> emits order-created once with paymentStatus: PAID
+    prismaMock.order.findUnique.mockResolvedValueOnce(unpaidBankOrder);
+    txMock.order.updateMany.mockResolvedValueOnce({ count: 1 });
+    txMock.order.update.mockResolvedValueOnce(paidBankOrderResponse);
+    prismaMock.inventoryBatch.findMany.mockResolvedValue([
+      { branchId: 'branch-q7', productId: 'prod-1', quantity: 12 },
+    ]);
+
+    await service.updateStatus(
+      'order-bank-2',
+      { status: OrderStatus.PAID },
+      Role.ADMIN,
+      'admin-1',
+    );
+
+    const createdCalls1 = n8nMock.emit.mock.calls.filter(
+      (c) => c[0] === 'order-created',
+    );
+    expect(createdCalls1).toHaveLength(1);
+    expect(createdCalls1[0][1]).toEqual(
+      expect.objectContaining({
+        event: 'order-created',
+        orderCode: 'CB-20261217-1001',
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentStatus: PaymentStatus.PAID,
+        subtotal: 60000,
+        shippingFee: 25000,
+        totalAmount: 85000,
+      }),
+    );
+
+    // 2. Admin clicks PAID again (already PAID) -> NO duplicate order-created
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      ...unpaidBankOrder,
+      status: OrderStatus.PAID,
+      paymentStatus: PaymentStatus.PAID,
+    });
+    txMock.order.update.mockResolvedValueOnce(paidBankOrderResponse);
+
+    await service.updateStatus(
+      'order-bank-2',
+      { status: OrderStatus.PAID },
+      Role.ADMIN,
+      'admin-1',
+    );
+
+    const createdCalls2 = n8nMock.emit.mock.calls.filter(
+      (c) => c[0] === 'order-created',
+    );
+    expect(createdCalls2).toHaveLength(1);
+
+    // 3. Cancelling an UNPAID BANK_TRANSFER order -> emits NO n8n notification at all
+    n8nMock.emit.mockClear();
+    prismaMock.order.findUnique.mockResolvedValueOnce(unpaidBankOrder);
+    txMock.inventoryBatch.update.mockResolvedValue({});
+    txMock.product.update.mockResolvedValue({});
+    txMock.order.update.mockResolvedValueOnce({
+      ...unpaidBankOrder,
+      status: OrderStatus.CANCELLED,
+      paymentStatus: PaymentStatus.UNPAID,
+    });
+
+    await service.updateStatus(
+      'order-bank-2',
+      { status: OrderStatus.CANCELLED },
+      Role.CUSTOMER,
+      'cust-1',
+    );
+    expect(n8nMock.emit).not.toHaveBeenCalled();
   });
 });
