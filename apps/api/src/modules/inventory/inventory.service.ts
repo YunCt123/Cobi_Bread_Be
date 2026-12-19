@@ -77,9 +77,22 @@ export class InventoryService {
     const baseWhere: Prisma.InventoryBatchWhereInput = {};
 
     // Ràng buộc chi nhánh theo quyền hạn
-    if (userRole === Role.BRANCH_MANAGER) {
+    if (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) {
       if (!userBranchId) {
-        throw new ForbiddenException('Quản lý chưa được gán vào chi nhánh');
+        throw new ForbiddenException(
+          userRole === Role.STAFF
+            ? 'Nhân viên chưa được gán vào chi nhánh'
+            : 'Quản lý chưa được gán vào chi nhánh',
+        );
+      }
+      if (
+        userRole === Role.STAFF &&
+        query.branchId &&
+        query.branchId !== userBranchId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem tồn kho thuộc chi nhánh của mình',
+        );
       }
       baseWhere.branchId = userBranchId;
     } else if (query.branchId) {

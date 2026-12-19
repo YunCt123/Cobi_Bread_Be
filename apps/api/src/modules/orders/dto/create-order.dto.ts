@@ -4,6 +4,7 @@ import {
   IsArray,
   IsEmail,
   IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -43,8 +44,11 @@ export class CreateOrderDto {
   @Type(() => OrderItemInputDto)
   items!: OrderItemInputDto[];
 
-  @ApiProperty({ enum: PaymentMethod, example: PaymentMethod.COD })
-  @IsEnum(PaymentMethod, {
+  @ApiProperty({
+    enum: [PaymentMethod.COD, PaymentMethod.BANK_TRANSFER],
+    example: PaymentMethod.COD,
+  })
+  @IsIn([PaymentMethod.COD, PaymentMethod.BANK_TRANSFER], {
     message: 'paymentMethod chỉ chấp nhận COD hoặc BANK_TRANSFER',
   })
   paymentMethod!: PaymentMethod;

@@ -1,2 +1,6 @@
 .agents/
 skills-lock.json
+/AGENTS.md
+AGENTS.md
+*.md
+PROMPT-BE.md.b64

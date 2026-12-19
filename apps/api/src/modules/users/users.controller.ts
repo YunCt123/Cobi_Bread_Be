@@ -20,12 +20,14 @@ import {
   QueryUsersDto,
   UpdateProfileDto,
   UpdateUserBranchDto,
+  UpdateUserDto,
   UpdateUserStatusDto,
 } from './dto/user.dto.js';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard.js';
 import { RolesGuard } from '../../common/guards/roles.guard.js';
 import { Roles } from '../../common/decorators/roles.decorator.js';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
+import type { CurrentUserPayload } from '../../common/decorators/current-user.decorator.js';
 
 @ApiTags('Users')
 @ApiBearerAuth()
@@ -56,12 +58,16 @@ export class UsersController {
 
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles(Role.ADMIN)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER)
   @ApiOperation({
-    summary: 'Danh sách người dùng kèm tổng số đơn & tổng chi tiêu (ADMIN)',
+    summary:
+      'Danh sách người dùng (ADMIN xem toàn bộ kèm roleCounts; BRANCH_MANAGER chỉ xem STAFF thuộc chi nhánh mình)',
   })
-  async findAll(@Query() query: QueryUsersDto) {
-    return this.usersService.findAll(query);
+  async findAll(
+    @Query() query: QueryUsersDto,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.usersService.findAll(query, user.role as Role, user.branchId);
   }
 
   @Post()
@@ -69,10 +75,22 @@ export class UsersController {
   @Roles(Role.ADMIN)
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
-    summary: 'Tạo tài khoản nhân sự mới (ADMIN hoặc BRANCH_MANAGER) (ADMIN)',
+    summary:
+      'Tạo tài khoản mới (ADMIN, BRANCH_MANAGER, STAFF bắt buộc branchId, B2B, CUSTOMER) (ADMIN)',
   })
   async create(@Body() dto: CreateUserDto) {
     return this.usersService.createUser(dto);
+  }
+
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Cập nhật thông tin, vai trò hoặc chi nhánh của người dùng (STAFF / BRANCH_MANAGER bắt buộc branchId) (ADMIN)',
+  })
+  async update(@Param('id') id: string, @Body() dto: UpdateUserDto) {
+    return this.usersService.updateUser(id, dto);
   }
 
   @Post('managers')

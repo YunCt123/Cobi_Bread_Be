@@ -10,6 +10,8 @@ datasource db {
 enum Role {
   ADMIN
   BRANCH_MANAGER
+  STAFF
+  B2B
   CUSTOMER
 }
 
@@ -32,6 +34,7 @@ enum OrderStatus {
 enum PaymentMethod {
   COD
   BANK_TRANSFER
+  CASH
 }
 
 enum BatchStatus {
@@ -66,8 +69,14 @@ enum B2bRfqStatus {
   CONTACTED
   QUOTED
   WON
+  COMPLETED
   LOST
   CANCELLED
+}
+
+enum StockReportStatus {
+  NEW
+  READ
 }
 
 model Branch {
@@ -88,6 +97,7 @@ model Branch {
   users            User[]
   inventoryBatches InventoryBatch[]
   orders           Order[]
+  stockReports     StockReport[]
   createdAt        DateTime         @default(now()) @map("created_at")
 
   @@index([region])
@@ -97,19 +107,24 @@ model Branch {
 model User {
   id              String           @id @default(uuid())
   email           String           @unique
-  passwordHash    String           @map("password_hash")
-  fullName        String           @map("full_name")
+  passwordHash          String           @map("password_hash")
+  mustChangePassword    Boolean          @default(false) @map("must_change_password")
+  tempPasswordExpiresAt DateTime?        @map("temp_password_expires_at")
+  fullName              String           @map("full_name")
   phone           String?
   isActive        Boolean          @default(true) @map("is_active")
   addresses       Json?
   role            Role             @default(CUSTOMER)
   branchId        String?          @map("branch_id")
   branch          Branch?          @relation(fields: [branchId], references: [id])
-  orders          Order[]
-  b2bRfqs         B2bRfq[]
-  receivedBatches InventoryBatch[] @relation("ReceivedInventoryBatches")
-  disposedBatches InventoryBatch[] @relation("DisposedInventoryBatches")
-  createdAt       DateTime         @default(now()) @map("created_at")
+  orders           Order[]
+  posOrders        Order[]          @relation("StaffPosOrders")
+  b2bRfqs          B2bRfq[]
+  receivedBatches  InventoryBatch[] @relation("ReceivedInventoryBatches")
+  disposedBatches  InventoryBatch[] @relation("DisposedInventoryBatches")
+  stockReports     StockReport[]    @relation("StaffStockReports")
+  readStockReports StockReport[]    @relation("ReadStockReports")
+  createdAt        DateTime         @default(now()) @map("created_at")
 
   @@map("users")
 }
@@ -194,6 +209,8 @@ model Order {
   orderCode       String        @unique @map("order_code")
   userId          String?       @map("user_id")
   user            User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  staffId         String?       @map("staff_id")
+  staff           User?         @relation("StaffPosOrders", fields: [staffId], references: [id], onDelete: SetNull)
   branchId        String?       @map("branch_id")
   branch          Branch?       @relation(fields: [branchId], references: [id], onDelete: Restrict)
   status          OrderStatus   @default(PENDING)
@@ -204,6 +221,7 @@ model Order {
   deliveryType     DeliveryType  @map("delivery_type")
   customerEmail   String?       @map("customer_email")
   discountAmount  Int           @default(0) @map("discount_amount")
+  shippingFee     Int           @default(0) @map("shipping_fee")
   totalAmount     Int           @map("total_amount")
   shippingAddress Json          @map("shipping_address")
   note            String?       @db.Text
@@ -212,6 +230,7 @@ model Order {
   updatedAt       DateTime      @updatedAt @map("updated_at")
 
   @@index([branchId, status])
+  @@index([branchId, staffId, createdAt])
   @@index([userId])
   @@index([createdAt])
   @@map("orders")
@@ -259,6 +278,7 @@ model B2bRfq {
   notes            String?
   adminNote        String?      @map("admin_note")
   status           B2bRfqStatus @default(NEW)
+  provisionedAt    DateTime?    @map("provisioned_at")
   items            B2bRfqItem[]
   createdAt        DateTime     @default(now()) @map("created_at")
   updatedAt        DateTime     @updatedAt @map("updated_at")
@@ -282,4 +302,24 @@ model B2bRfqItem {
   @@index([rfqId])
   @@index([productId])
   @@map("b2b_rfq_items")
+}
+
+model StockReport {
+  id        String            @id @default(uuid())
+  branchId  String            @map("branch_id")
+  branch    Branch            @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  staffId   String            @map("staff_id")
+  staff     User              @relation("StaffStockReports", fields: [staffId], references: [id], onDelete: Cascade)
+  items     Json
+  note      String?           @db.Text
+  status    StockReportStatus @default(NEW)
+  readAt    DateTime?         @map("read_at")
+  readById  String?           @map("read_by_id")
+  readBy    User?             @relation("ReadStockReports", fields: [readById], references: [id], onDelete: SetNull)
+  createdAt DateTime          @default(now()) @map("created_at")
+  updatedAt DateTime          @updatedAt @map("updated_at")
+
+  @@index([branchId, status, createdAt])
+  @@index([staffId, createdAt])
+  @@map("stock_reports")
 }

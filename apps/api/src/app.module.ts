@@ -15,6 +15,7 @@ import { N8nModule } from './modules/n8n/n8n.module.js';
 import { B2bRfqModule } from './modules/b2b-rfq/b2b-rfq.module.js';
 import { RealtimeModule } from './modules/realtime/realtime.module.js';
 import { PaymentsModule } from './modules/payments/payments.module.js';
+import { StaffModule } from './modules/staff/staff.module.js';
 
 @Module({
   imports: [
@@ -32,6 +33,7 @@ import { PaymentsModule } from './modules/payments/payments.module.js';
     AnalyticsModule,
     UploadsModule,
     B2bRfqModule,
+    StaffModule,
   ],
   controllers: [AppController],
   providers: [AppService],

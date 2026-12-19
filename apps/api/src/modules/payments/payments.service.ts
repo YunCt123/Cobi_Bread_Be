@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  BatchStatus,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -14,6 +15,11 @@ import {
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
+import {
+  buildOrderCreatedWebhookPayload,
+  buildWebhookItemsFromOrderItems,
+} from '../orders/order-notification.helper.js';
+import { resolveOrderBreakdown } from '../orders/shipping-fee.helper.js';
 import { parseVnpayPayDate, VnpayService } from './vnpay.service.js';
 
 export interface VnpayIpnResponse {
@@ -116,6 +122,8 @@ export class PaymentsService {
         status: true,
         paymentMethod: true,
         paymentStatus: true,
+        discountAmount: true,
+        shippingFee: true,
         totalAmount: true,
         paidAt: true,
         paymentReference: true,
@@ -127,14 +135,17 @@ export class PaymentsService {
       throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${orderId}`);
     }
 
-    if (userRole === Role.CUSTOMER && order.userId !== userId) {
+    if (
+      (userRole === Role.CUSTOMER || userRole === Role.B2B) &&
+      order.userId !== userId
+    ) {
       throw new ForbiddenException(
         'Bạn không có quyền xem thông tin thanh toán của đơn hàng này',
       );
     }
 
     if (
-      userRole === Role.BRANCH_MANAGER &&
+      (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) &&
       (!userBranchId || order.branchId !== userBranchId)
     ) {
       throw new ForbiddenException(
@@ -148,6 +159,8 @@ export class PaymentsService {
       paymentMethod: order.paymentMethod,
       paymentStatus: order.paymentStatus,
       orderStatus: order.status,
+      discountAmount: order.discountAmount,
+      shippingFee: order.shippingFee,
       totalAmount: order.totalAmount,
       paidAt: order.paidAt,
       paymentReference: order.paymentReference,
@@ -174,6 +187,12 @@ export class PaymentsService {
     const order = await this.prisma.order.findUnique({
       where: { orderCode },
       include: {
+        items: {
+          select: {
+            quantity: true,
+            unitPrice: true,
+          },
+        },
         branch: true,
         user: {
           select: {
@@ -224,33 +243,62 @@ export class PaymentsService {
       return { RspCode: '00', Message: 'Confirm Success' };
     }
 
-    // 6. Giao dịch thành công -> cập nhật PAID, paidAt, paymentReference + emit realtime & n8n
+    // 6. Giao dịch thành công -> cập nhật UNPAID -> PAID nguyên tử trong transaction để chống bắn webhook trùng khi IPN lặp/đồng thời
     const paidAt =
       parseVnpayPayDate(readQueryString(query, 'vnp_PayDate')) ?? new Date();
     const nextStatus =
       order.status === OrderStatus.PENDING ? OrderStatus.PAID : order.status;
     const paymentReference = transactionNo ?? txnRef ?? order.orderCode;
 
-    const updated = await this.prisma.order.update({
-      where: { id: order.id },
-      data: {
-        paymentStatus: PaymentStatus.PAID,
-        status: nextStatus,
-        paidAt,
-        paymentReference,
-      },
-      include: {
-        branch: true,
-        user: {
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-            phone: true,
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.order.updateMany({
+        where: {
+          id: order.id,
+          paymentStatus: PaymentStatus.UNPAID,
+          status: { not: OrderStatus.CANCELLED },
+        },
+        data: {
+          paymentStatus: PaymentStatus.PAID,
+          status: nextStatus,
+          paidAt,
+          paymentReference,
+        },
+      });
+
+      if (claim.count === 0) {
+        return null;
+      }
+
+      return tx.order.findUnique({
+        where: { id: order.id },
+        include: {
+          items: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  storageType: true,
+                },
+              },
+            },
+          },
+          branch: true,
+          user: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+              phone: true,
+            },
           },
         },
-      },
+      });
     });
+
+    if (!updated) {
+      return { RspCode: '02', Message: 'Order already confirmed' };
+    }
 
     this.realtimeService.emitOrderUpdated({
       orderId: updated.id,
@@ -262,6 +310,50 @@ export class PaymentsService {
       action: 'payment_confirmed',
     });
 
+    const breakdown = resolveOrderBreakdown(updated);
+
+    // Đơn BANK_TRANSFER chuyển UNPAID -> PAID lần đầu qua IPN -> bắn order-created (Telegram + Gmail) đúng 1 lần
+    if (updated.paymentMethod === PaymentMethod.BANK_TRANSFER) {
+      const stockMap = new Map<string, number>();
+      const itemProductIds = Array.from(
+        new Set((updated.items ?? []).map((it) => it.productId)),
+      );
+      if (updated.branchId && itemProductIds.length > 0) {
+        const batches = await this.prisma.inventoryBatch.findMany({
+          where: {
+            branchId: updated.branchId,
+            productId: { in: itemProductIds },
+            status: BatchStatus.AVAILABLE,
+            quantity: { gt: 0 },
+            expiresAt: { gt: new Date() },
+          },
+          select: { productId: true, quantity: true },
+        });
+        for (const batch of batches) {
+          stockMap.set(
+            batch.productId,
+            (stockMap.get(batch.productId) ?? 0) + batch.quantity,
+          );
+        }
+      }
+
+      const webhookItems = buildWebhookItemsFromOrderItems(
+        updated.items ?? [],
+        stockMap,
+      );
+
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: updated,
+          items: webhookItems,
+          subtotal: breakdown.subtotal,
+          discountAmount: breakdown.discountAmount,
+          shippingFee: breakdown.shippingFee,
+        }),
+      );
+    }
+
     await this.n8nService.emit('order-status', {
       event: 'order-status',
       orderId: updated.id,
@@ -271,6 +363,9 @@ export class PaymentsService {
       paymentStatus: updated.paymentStatus,
       paymentReference: updated.paymentReference,
       paidAt: updated.paidAt,
+      subtotal: breakdown.subtotal,
+      discountAmount: breakdown.discountAmount,
+      shippingFee: breakdown.shippingFee,
       totalAmount: updated.totalAmount,
       customerEmail: updated.customerEmail ?? null,
       shippingAddress: updated.shippingAddress,

@@ -21,10 +21,14 @@ export class BranchScopeGuard implements CanActivate {
       return true;
     }
 
-    // BRANCH_MANAGER chỉ được truy cập dữ liệu thuộc branchId của mình
-    if (user.role === Role.BRANCH_MANAGER) {
+    // BRANCH_MANAGER và STAFF chỉ được truy cập dữ liệu thuộc branchId của mình
+    if (user.role === Role.BRANCH_MANAGER || user.role === Role.STAFF) {
       if (!user.branchId) {
-        throw new ForbiddenException('Quản lý chi nhánh chưa được gán vào chi nhánh nào');
+        throw new ForbiddenException(
+          user.role === Role.STAFF
+            ? 'Nhân viên chưa được gán vào chi nhánh nào'
+            : 'Quản lý chi nhánh chưa được gán vào chi nhánh nào',
+        );
       }
 
       // Kiểm tra branchId từ params (:branchId), query (?branchId=), hoặc body ({ branchId })
