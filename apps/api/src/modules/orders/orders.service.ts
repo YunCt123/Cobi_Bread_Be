@@ -18,22 +18,20 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
+import { CreatePosOrderDto } from './dto/create-pos-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
-
-function formatVietnamDateTime(date: Date): string {
-  return new Intl.DateTimeFormat('vi-VN', {
-    timeZone: 'Asia/Ho_Chi_Minh',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(date);
-}
+import {
+  buildOrderCreatedWebhookPayload,
+  buildWebhookItemsFromOrderItems,
+  formatVietnamDateTime,
+} from './order-notification.helper.js';
+import {
+  calculateOrderTotalAmount,
+  calculateShippingFee,
+  resolveOrderBreakdown,
+} from './shipping-fee.helper.js';
 
 @Injectable()
 export class OrdersService {
@@ -100,13 +98,129 @@ export class OrdersService {
     }));
   }
 
+  /**
+   * Trừ tồn kho FEFO dùng chung cho cả đơn đặt online (`createOrder`) và đơn bán tại quầy POS (`createPosOrder`).
+   * Phải được gọi bên trong `prisma.$transaction`.
+   */
+  private async deductAvailableBatchesFefo(
+    tx: Prisma.TransactionClient,
+    branchId: string,
+    branchName: string,
+    items: Array<{ productId: string; quantity: number }>,
+    now: Date,
+  ) {
+    // Gộp số lượng nếu client gửi trùng productId
+    const itemQuantityMap = new Map<string, number>();
+    for (const item of items) {
+      const currentQty = itemQuantityMap.get(item.productId) || 0;
+      itemQuantityMap.set(item.productId, currentQty + item.quantity);
+    }
+
+    const orderItemsToCreate: Array<{
+      productId: string;
+      batchId: string;
+      quantity: number;
+      unitPrice: number;
+    }> = [];
+
+    const webhookItems: Array<{
+      productId: string;
+      name: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      storageType: StorageType;
+      remainingBranchStock: number;
+    }> = [];
+
+    for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
+      const product = await tx.product.findUnique({
+        where: { id: productId },
+      });
+
+      if (!product || !product.isActive) {
+        throw new NotFoundException(
+          `Sản phẩm với ID '${productId}' không tồn tại hoặc đã ngừng kinh doanh`,
+        );
+      }
+
+      const availableBatches = await tx.inventoryBatch.findMany({
+        where: {
+          branchId,
+          productId,
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: now },
+        },
+        orderBy: { expiresAt: 'asc' },
+      });
+
+      const availableQty = availableBatches.reduce(
+        (sum, b) => sum + b.quantity,
+        0,
+      );
+
+      if (requestedQuantity > availableQty) {
+        throw new BadRequestException(
+          `Sản phẩm '${product.name}' tại chi nhánh '${branchName}' không đủ tồn kho khả dụng (Yêu cầu: ${requestedQuantity}, Tối đa còn lại: ${availableQty})`,
+        );
+      }
+
+      let remainingToDeduct = requestedQuantity;
+      for (const batch of availableBatches) {
+        if (remainingToDeduct <= 0) break;
+        const deductAmount = Math.min(batch.quantity, remainingToDeduct);
+
+        await tx.inventoryBatch.update({
+          where: { id: batch.id },
+          data: { quantity: { decrement: deductAmount } },
+        });
+
+        orderItemsToCreate.push({
+          productId,
+          batchId: batch.id,
+          quantity: deductAmount,
+          unitPrice: product.price,
+        });
+
+        remainingToDeduct -= deductAmount;
+      }
+
+      if (product.quantity > 0) {
+        await tx.product.update({
+          where: { id: product.id },
+          data: {
+            quantity: Math.max(0, product.quantity - requestedQuantity),
+          },
+        });
+      }
+
+      webhookItems.push({
+        productId,
+        name: product.name,
+        quantity: requestedQuantity,
+        unitPrice: product.price,
+        lineTotal: requestedQuantity * product.price,
+        storageType: product.storageType,
+        remainingBranchStock: availableQty - requestedQuantity,
+      });
+    }
+
+    const subtotal = orderItemsToCreate.reduce(
+      (sum, it) => sum + it.quantity * it.unitPrice,
+      0,
+    );
+
+    return { orderItemsToCreate, webhookItems, subtotal };
+  }
+
   async createOrder(dto: CreateOrderDto, userId?: string | null) {
     const normalizedBranchId = dto.branchId?.trim();
     if (!normalizedBranchId) {
       throw new BadRequestException('branchId là bắt buộc khi đặt hàng');
     }
 
-    const webhookItems: Array<{
+    let webhookItems: Array<{
       productId: string;
       name: string;
       quantity: number;
@@ -133,107 +247,29 @@ export class OrdersService {
         );
       }
 
-      // 2. Gộp số lượng nếu client gửi trùng productId
-      const itemQuantityMap = new Map<string, number>();
-      for (const item of dto.items) {
-        const currentQty = itemQuantityMap.get(item.productId) || 0;
-        itemQuantityMap.set(item.productId, currentQty + item.quantity);
-      }
-
-      const orderItemsToCreate: Array<{
-        productId: string;
-        batchId: string;
-        quantity: number;
-        unitPrice: number;
-      }> = [];
-
-      // 3. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
-      for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
-        const product = await tx.product.findUnique({
-          where: { id: productId },
-        });
-
-        if (!product || !product.isActive) {
-          throw new NotFoundException(
-            `Sản phẩm với ID '${productId}' không tồn tại hoặc đã ngừng kinh doanh`,
-          );
-        }
-
-        const availableBatches = await tx.inventoryBatch.findMany({
-          where: {
-            branchId: normalizedBranchId,
-            productId,
-            status: BatchStatus.AVAILABLE,
-            quantity: { gt: 0 },
-            expiresAt: { gt: now },
-          },
-          orderBy: { expiresAt: 'asc' },
-        });
-
-        const availableQty = availableBatches.reduce(
-          (sum, b) => sum + b.quantity,
-          0,
-        );
-
-        if (requestedQuantity > availableQty) {
-          throw new BadRequestException(
-            `Sản phẩm '${product.name}' tại chi nhánh '${branch.name}' không đủ tồn kho khả dụng (Yêu cầu: ${requestedQuantity}, Tối đa còn lại: ${availableQty})`,
-          );
-        }
-
-        let remainingToDeduct = requestedQuantity;
-        for (const batch of availableBatches) {
-          if (remainingToDeduct <= 0) break;
-          const deductAmount = Math.min(batch.quantity, remainingToDeduct);
-
-          await tx.inventoryBatch.update({
-            where: { id: batch.id },
-            data: { quantity: { decrement: deductAmount } },
-          });
-
-          orderItemsToCreate.push({
-            productId,
-            batchId: batch.id,
-            quantity: deductAmount,
-            unitPrice: product.price,
-          });
-
-          remainingToDeduct -= deductAmount;
-        }
-
-        if (product.quantity > 0) {
-          await tx.product.update({
-            where: { id: product.id },
-            data: {
-              quantity: Math.max(0, product.quantity - requestedQuantity),
-            },
-          });
-        }
-
-        webhookItems.push({
-          productId,
-          name: product.name,
-          quantity: requestedQuantity,
-          unitPrice: product.price,
-          lineTotal: requestedQuantity * product.price,
-          storageType: product.storageType,
-          remainingBranchStock: availableQty - requestedQuantity,
-        });
-      }
-
-      // 4. Tính subtotal, discountAmount và totalAmount
-      subtotal = orderItemsToCreate.reduce(
-        (sum, it) => sum + it.quantity * it.unitPrice,
-        0,
+      // 2. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
+      const fefoResult = await this.deductAvailableBatchesFefo(
+        tx,
+        normalizedBranchId,
+        branch.name,
+        dto.items,
+        now,
       );
+      const orderItemsToCreate = fefoResult.orderItemsToCreate;
+      webhookItems = fefoResult.webhookItems;
+      subtotal = fefoResult.subtotal;
+
+      // 3. Tính discountAmount, shippingFee và totalAmount
       discountAmount = Math.min(
         Math.max(0, dto.discountAmount ?? 0),
         subtotal,
       );
-      // Phí giao hàng: đồng bộ với FE checkout — PICKUP miễn phí,
-      // EXPRESS_NOW/SCHEDULED tính 25.000đ và phải cộng vào totalAmount.
-      shippingFee = dto.deliveryType === DeliveryType.PICKUP ? 0 : 25000;
-      const totalAmount = Math.max(0, subtotal - discountAmount) + shippingFee;
+      shippingFee = calculateShippingFee(dto.deliveryType);
+      const totalAmount = calculateOrderTotalAmount(
+        subtotal,
+        discountAmount,
+        shippingFee,
+      );
 
       // 5. Tạo mã đơn hàng dạng CB-YYYYMMDD-XXXX
       const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
@@ -256,6 +292,7 @@ export class OrdersService {
           deliveryType: dto.deliveryType,
           customerEmail: dto.customerEmail.trim(),
           discountAmount,
+          shippingFee,
           totalAmount,
           shippingAddress: dto.shippingAddress,
           note: dto.note?.trim() ?? null,
@@ -297,62 +334,23 @@ export class OrdersService {
           },
         },
       });
-    }, { timeout: 20000, maxWait: 10000 });
-
-    const hasFreshItems = webhookItems.some(
-      (item) => item.storageType === StorageType.FRESH,
-    );
-    const hasFrozenItems = webhookItems.some(
-      (item) => item.storageType === StorageType.FROZEN,
-    );
-    const totalItems = webhookItems.reduce((sum, it) => sum + it.quantity, 0);
-
-    const shipping = (createdOrder.shippingAddress ?? {}) as Record<
-      string,
-      unknown
-    >;
-    const customerName = String(
-      shipping.recipientName ?? shipping.fullName ?? shipping.name ?? '',
-    );
-    const customerPhone = String(shipping.phone ?? shipping.phoneNumber ?? '');
-    const createdAtDate =
-      createdOrder.createdAt instanceof Date
-        ? createdOrder.createdAt
-        : new Date(createdOrder.createdAt ?? Date.now());
-
-    await this.n8nService.emit('order-created', {
-      event: 'order-created',
-      orderId: createdOrder.id,
-      orderCode: createdOrder.orderCode,
-      createdAt: createdAtDate.toISOString(),
-      createdAtFormatted: formatVietnamDateTime(createdAtDate),
-      customerName,
-      customerEmail: createdOrder.customerEmail ?? dto.customerEmail.trim(),
-      customerPhone,
-      shippingAddress: createdOrder.shippingAddress,
-      branchId: createdOrder.branchId,
-      branch: createdOrder.branch
-        ? {
-            id: createdOrder.branch.id,
-            name: createdOrder.branch.name,
-            region: createdOrder.branch.region,
-            address: createdOrder.branch.address,
-          }
-        : null,
-      status: createdOrder.status,
-      paymentMethod: createdOrder.paymentMethod,
-      paymentStatus: createdOrder.paymentStatus,
-      deliveryType: createdOrder.deliveryType,
-      items: webhookItems,
-      totalItems,
-      subtotal,
-      discountAmount,
-      shippingFee,
-      totalAmount: createdOrder.totalAmount,
-      note: createdOrder.note ?? null,
-      hasFreshItems,
-      hasFrozenItems,
     });
+
+    // Chỉ bắn webhook order-created ngay khi tạo đối với đơn COD / CASH.
+    // Đơn BANK_TRANSFER (VNPAY / chuyển khoản) chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
+    if (createdOrder.paymentMethod !== PaymentMethod.BANK_TRANSFER) {
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: createdOrder,
+          items: webhookItems,
+          subtotal,
+          discountAmount,
+          shippingFee,
+          fallbackCustomerEmail: dto.customerEmail.trim(),
+        }),
+      );
+    }
 
     this.realtimeService.emitOrderCreated({
       orderId: createdOrder.id,
@@ -370,6 +368,178 @@ export class OrdersService {
     }
 
     return createdOrder;
+  }
+
+  /**
+   * Tạo đơn bán hàng tại quầy (POS) cho nhân viên chi nhánh (STAFF):
+   * - Gắn cứng branchId của nhân viên và ghi nhận staffId người bán.
+   * - Tái dùng logic trừ tồn kho FEFO (`deductAvailableBatchesFefo`) trong transaction.
+   * - Hoàn tất ngay (status = DELIVERED, paymentStatus = PAID, deliveryType = PICKUP, shippingFee = 0).
+   */
+  async createPosOrder(
+    dto: CreatePosOrderDto,
+    staffUserId: string,
+    staffBranchId?: string | null,
+  ) {
+    if (!staffBranchId) {
+      throw new ForbiddenException('Nhân viên chưa được gán vào chi nhánh nào');
+    }
+
+    if (dto.branchId && dto.branchId.trim() !== staffBranchId) {
+      throw new ForbiddenException(
+        'Nhân viên chỉ có quyền tạo đơn bán tại quầy cho chi nhánh của mình',
+      );
+    }
+
+    let posWebhookItems: Array<{
+      productId: string;
+      name: string;
+      quantity: number;
+      unitPrice: number;
+      lineTotal: number;
+      storageType: StorageType;
+      remainingBranchStock: number;
+    }> = [];
+    let posSubtotal = 0;
+    let posDiscountAmount = 0;
+    let posShippingFee = 0;
+
+    const createdOrder = await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+
+      const branch = await tx.branch.findUnique({
+        where: { id: staffBranchId },
+      });
+      if (!branch || !branch.isActive) {
+        throw new NotFoundException(
+          `Chi nhánh với ID '${staffBranchId}' không tồn tại hoặc đang ngừng hoạt động`,
+        );
+      }
+
+      const fefoResult = await this.deductAvailableBatchesFefo(
+        tx,
+        staffBranchId,
+        branch.name,
+        dto.items,
+        now,
+      );
+      posWebhookItems = fefoResult.webhookItems;
+
+      posSubtotal = fefoResult.subtotal;
+      posDiscountAmount = Math.min(
+        Math.max(0, dto.discountAmount ?? 0),
+        posSubtotal,
+      );
+      posShippingFee = calculateShippingFee(DeliveryType.PICKUP);
+      const totalAmount = calculateOrderTotalAmount(
+        posSubtotal,
+        posDiscountAmount,
+        posShippingFee,
+      );
+
+      const dateStr = now.toISOString().slice(0, 10).replace(/-/g, '');
+      const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+      const orderCode = `POS-${dateStr}-${randomSuffix}`;
+
+      return tx.order.create({
+        data: {
+          orderCode,
+          userId: null,
+          staffId: staffUserId,
+          branchId: staffBranchId,
+          status: OrderStatus.DELIVERED,
+          paymentMethod: dto.paymentMethod ?? PaymentMethod.CASH,
+          paymentStatus: PaymentStatus.PAID,
+          paidAt: now,
+          deliveryType: DeliveryType.PICKUP,
+          customerEmail: null,
+          discountAmount: posDiscountAmount,
+          shippingFee: posShippingFee,
+          totalAmount,
+          shippingAddress: {
+            type: 'POS',
+            recipientName: dto.customerName?.trim() || 'Khách mua tại quầy',
+            phone: dto.customerPhone?.trim() || '',
+            address: branch.address,
+          },
+          note: dto.note?.trim() ?? null,
+          items: {
+            create: fefoResult.orderItemsToCreate,
+          },
+        },
+        include: {
+          items: {
+            include: {
+              product: {
+                select: {
+                  id: true,
+                  name: true,
+                  nameEn: true,
+                  sku: true,
+                  price: true,
+                  storageType: true,
+                },
+              },
+              batch: {
+                select: {
+                  id: true,
+                  batchCode: true,
+                  expiresAt: true,
+                },
+              },
+            },
+          },
+          branch: {
+            select: {
+              id: true,
+              name: true,
+              nameEn: true,
+              region: true,
+              address: true,
+              city: true,
+            },
+          },
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
+        },
+      });
+    });
+
+    if (
+      createdOrder.paymentMethod === PaymentMethod.CASH ||
+      createdOrder.paymentStatus === PaymentStatus.PAID
+    ) {
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: createdOrder,
+          items: posWebhookItems,
+          subtotal: posSubtotal,
+          discountAmount: posDiscountAmount,
+          shippingFee: posShippingFee,
+        }),
+      );
+    }
+
+    this.realtimeService.emitOrderCreated({
+      orderId: createdOrder.id,
+      orderCode: createdOrder.orderCode,
+      branchId: createdOrder.branchId,
+      userId: null,
+    });
+
+    this.realtimeService.emitInventoryUpdated({
+      branchId: staffBranchId,
+      productIds: posWebhookItems.map((it) => it.productId),
+      action: 'pos_order_created',
+    });
+
+    return this.enrichOrderSummary(createdOrder);
   }
 
   async getMyOrders(userId: string) {
@@ -415,6 +585,7 @@ export class OrdersService {
     T extends {
       shippingAddress?: unknown;
       user?: { fullName?: string | null; phone?: string | null } | null;
+      staff?: { id?: string; fullName?: string | null; email?: string | null } | null;
       items?: Array<{
         quantity: number;
         unitPrice?: number;
@@ -433,6 +604,7 @@ export class OrdersService {
     const customerPhone = String(
       shipping.phone ?? shipping.phoneNumber ?? order.user?.phone ?? '',
     );
+    const staffName = order.staff?.fullName ?? null;
 
     const items = (order.items ?? []).map((item) => ({
       ...item,
@@ -445,6 +617,7 @@ export class OrdersService {
       ...order,
       customerName,
       customerPhone,
+      staffName,
       subtotal,
       totalItems,
       ...(order.items && { items }),
@@ -455,15 +628,43 @@ export class OrdersService {
     query: QueryOrdersDto,
     userRole: Role,
     userBranchId?: string | null,
+    userId?: string | null,
   ) {
     const baseWhere: Prisma.OrderWhereInput = {};
 
-    if (userRole === Role.BRANCH_MANAGER) {
+    if (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) {
       if (!userBranchId) {
-        throw new ForbiddenException('Quản lý chưa được gán chi nhánh');
+        throw new ForbiddenException(
+          userRole === Role.STAFF
+            ? 'Nhân viên chưa được gán chi nhánh'
+            : 'Quản lý chưa được gán chi nhánh',
+        );
       }
-      // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý
+      if (
+        userRole === Role.STAFF &&
+        query.branchId &&
+        query.branchId !== userBranchId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
+        );
+      }
+      if (
+        userRole === Role.STAFF &&
+        query.staffId &&
+        userId &&
+        query.staffId.trim() !== userId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền xem đơn POS của chính mình',
+        );
+      }
+      // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý / nhân viên
       baseWhere.branchId = userBranchId;
+      // STAFF chỉ thấy đơn POS do chính mình bán
+      if (userRole === Role.STAFF && userId) {
+        baseWhere.staffId = userId;
+      }
     } else if (query.unassignedOnly) {
       baseWhere.branchId = null;
     } else if (query.branchId) {
@@ -471,6 +672,15 @@ export class OrdersService {
     }
 
     const where: Prisma.OrderWhereInput = { ...baseWhere };
+
+    // ADMIN & BRANCH_MANAGER có thể lọc theo nhân viên bán (staffId) hoặc chỉ đơn POS (posOnly)
+    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+      if (query.staffId?.trim()) {
+        where.staffId = query.staffId.trim();
+      } else if (query.posOnly) {
+        where.staffId = { not: null };
+      }
+    }
 
     const statusGroups: Record<string, OrderStatus[]> = {
       PENDING_GROUP: [OrderStatus.PENDING, OrderStatus.PAID],
@@ -558,6 +768,13 @@ export class OrdersService {
             phone: true,
           },
         },
+        staff: {
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+          },
+        },
       },
       }),
     ]);
@@ -631,6 +848,13 @@ export class OrdersService {
             phone: true,
           },
         },
+        staff: {
+          select: {
+            id: true,
+            email: true,
+            fullName: true,
+          },
+        },
       },
     });
 
@@ -638,19 +862,35 @@ export class OrdersService {
       throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${id}`);
     }
 
-    if (userRole === Role.CUSTOMER && order.userId !== userId) {
+    if (
+      (userRole === Role.CUSTOMER || userRole === Role.B2B) &&
+      order.userId !== userId
+    ) {
       throw new ForbiddenException('Không có quyền xem đơn hàng này');
     }
 
-    if (userRole === Role.BRANCH_MANAGER) {
+    if (userRole === Role.BRANCH_MANAGER || userRole === Role.STAFF) {
       if (!userBranchId || order.branchId !== userBranchId) {
         throw new ForbiddenException(
           'Bạn chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
         );
       }
+      if (
+        userRole === Role.STAFF &&
+        order.staffId !== null &&
+        order.staffId !== userId
+      ) {
+        throw new ForbiddenException(
+          'Nhân viên không có quyền xem đơn POS của nhân viên khác',
+        );
+      }
     }
 
-    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+    if (
+      userRole === Role.ADMIN ||
+      userRole === Role.BRANCH_MANAGER ||
+      userRole === Role.STAFF
+    ) {
       const [enrichedStock] = await this.attachCurrentBranchRemainingQty([
         order,
       ]);
@@ -719,6 +959,7 @@ export class OrdersService {
       totalItems: order.totalItems,
       subtotal: order.subtotal,
       discountAmount: order.discountAmount ?? 0,
+      shippingFee: order.shippingFee ?? 0,
       totalAmount: order.totalAmount,
       note: order.note ?? null,
     };
@@ -827,7 +1068,7 @@ export class OrdersService {
     }
 
     // Kiểm tra quyền hạn
-    if (userRole === Role.CUSTOMER) {
+    if (userRole === Role.CUSTOMER || userRole === Role.B2B) {
       if (order.userId !== userId) {
         throw new ForbiddenException(
           'Bạn không có quyền thao tác trên đơn hàng này',
@@ -840,6 +1081,30 @@ export class OrdersService {
         throw new BadRequestException(
           `Chỉ có thể hủy đơn khi đang ở trạng thái PENDING (Trạng thái hiện tại: ${order.status})`,
         );
+      }
+    } else if (userRole === Role.STAFF) {
+      if (!userBranchId || order.branchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Bạn chỉ có quyền thao tác đơn hàng thuộc chi nhánh của mình',
+        );
+      }
+      if (!order.staffId) {
+        throw new ForbiddenException(
+          'Nhân viên chi nhánh không có quyền thay đổi trạng thái đơn đặt online',
+        );
+      }
+      if (order.staffId !== userId) {
+        throw new ForbiddenException(
+          'Nhân viên không có quyền sửa hoặc hủy đơn POS của nhân viên khác',
+        );
+      }
+      if (dto.status !== OrderStatus.CANCELLED) {
+        throw new ForbiddenException(
+          'Nhân viên chỉ có quyền hủy đơn POS do chính mình tạo',
+        );
+      }
+      if (order.status === OrderStatus.CANCELLED) {
+        throw new BadRequestException('Đơn POS này đã được hủy trước đó');
       }
     } else if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
@@ -865,6 +1130,15 @@ export class OrdersService {
     const isCancelling =
       dto.status === OrderStatus.CANCELLED &&
       order.status !== OrderStatus.CANCELLED;
+
+    const isManualBankTransferPaidConfirm =
+      (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) &&
+      order.paymentMethod === PaymentMethod.BANK_TRANSFER &&
+      order.status !== OrderStatus.CANCELLED &&
+      (dto.status === OrderStatus.PAID ||
+        dto.paymentStatus === PaymentStatus.PAID);
+
+    let transitionedBankTransferToPaid = false;
 
     const updatedOrder = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
@@ -999,11 +1273,36 @@ export class OrdersService {
 
       // 3. Xử lý PaymentStatus tương ứng
       let paymentStatus = order.paymentStatus;
-      if (
+      let paidAtUpdate: Date | undefined;
+
+      if (isManualBankTransferPaidConfirm) {
+        // Kiểm tra & chuyển trạng thái UNPAID -> PAID nguyên tử trong transaction để chống bắn webhook trùng khi xác nhận 2 lần đồng thời
+        if (order.paymentStatus === PaymentStatus.UNPAID) {
+          const claim = await tx.order.updateMany({
+            where: {
+              id,
+              paymentStatus: PaymentStatus.UNPAID,
+              status: { not: OrderStatus.CANCELLED },
+            },
+            data: {
+              status: dto.status,
+              paymentStatus: PaymentStatus.PAID,
+              paidAt: order.paidAt ?? now,
+            },
+          });
+
+          if (claim.count > 0) {
+            transitionedBankTransferToPaid = true;
+            paymentStatus = PaymentStatus.PAID;
+            paidAtUpdate = order.paidAt ?? now;
+          }
+        }
+      } else if (
         dto.status === OrderStatus.DELIVERED &&
         order.paymentMethod === PaymentMethod.COD
       ) {
         paymentStatus = PaymentStatus.PAID;
+        paidAtUpdate = order.paidAt ?? now;
       } else if (
         dto.status === OrderStatus.CANCELLED &&
         order.paymentStatus === PaymentStatus.PAID
@@ -1016,6 +1315,7 @@ export class OrdersService {
         data: {
           status: dto.status,
           paymentStatus,
+          ...(paidAtUpdate ? { paidAt: paidAtUpdate } : {}),
         },
         include: {
           items: {
@@ -1033,29 +1333,104 @@ export class OrdersService {
               phone: true,
             },
           },
+          staff: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
         },
       });
-    }, { timeout: 20000, maxWait: 10000 });
+    });
 
     const updatedRecord = updatedOrder as typeof updatedOrder & {
-      branch?: unknown;
-      user?: unknown;
+      branch?: {
+        id: string;
+        name: string;
+        region?: string | null;
+        address?: string | null;
+      } | null;
+      user?: {
+        id: string;
+        fullName?: string | null;
+        email?: string | null;
+        phone?: string | null;
+      } | null;
     };
+    const breakdown = resolveOrderBreakdown(updatedOrder);
 
-    await this.n8nService.emit('order-status', {
-      event: 'order-status',
-      orderId: updatedOrder.id,
-      orderCode: updatedOrder.orderCode,
-      previousStatus: order.status,
-      status: updatedOrder.status,
-      paymentStatus: updatedOrder.paymentStatus,
-      totalAmount: updatedOrder.totalAmount,
-      customerEmail: updatedOrder.customerEmail ?? null,
-      shippingAddress: updatedOrder.shippingAddress,
-      customer: updatedRecord.user ?? null,
-      branch: updatedRecord.branch ?? null,
-      updatedAt: updatedOrder.updatedAt,
-    });
+    const isCancellingUnpaidBankTransfer =
+      updatedOrder.paymentMethod === PaymentMethod.BANK_TRANSFER &&
+      order.paymentStatus === PaymentStatus.UNPAID &&
+      updatedOrder.status === OrderStatus.CANCELLED;
+
+    // Đơn BANK_TRANSFER chuyển UNPAID -> PAID thủ công bởi admin/manager -> bắn order-created đúng 1 lần
+    if (transitionedBankTransferToPaid) {
+      const stockMap = new Map<string, number>();
+      const itemProductIds = Array.from(
+        new Set((updatedOrder.items ?? []).map((it) => it.productId)),
+      );
+      if (updatedOrder.branchId && itemProductIds.length > 0) {
+        const batches = await this.prisma.inventoryBatch.findMany({
+          where: {
+            branchId: updatedOrder.branchId,
+            productId: { in: itemProductIds },
+            status: BatchStatus.AVAILABLE,
+            quantity: { gt: 0 },
+            expiresAt: { gt: new Date() },
+          },
+          select: { productId: true, quantity: true },
+        });
+        for (const batch of batches) {
+          stockMap.set(
+            batch.productId,
+            (stockMap.get(batch.productId) ?? 0) + batch.quantity,
+          );
+        }
+      }
+
+      const webhookItems = buildWebhookItemsFromOrderItems(
+        updatedOrder.items ?? [],
+        stockMap,
+      );
+
+      await this.n8nService.emit(
+        'order-created',
+        buildOrderCreatedWebhookPayload({
+          order: {
+            ...updatedOrder,
+            branch: updatedRecord.branch ?? null,
+            user: updatedRecord.user ?? null,
+          },
+          items: webhookItems,
+          subtotal: breakdown.subtotal,
+          discountAmount: breakdown.discountAmount,
+          shippingFee: breakdown.shippingFee,
+        }),
+      );
+    }
+
+    // Đơn BANK_TRANSFER bị hủy khi chưa thanh toán -> không bắn bất kỳ thông báo nào
+    if (!isCancellingUnpaidBankTransfer) {
+      await this.n8nService.emit('order-status', {
+        event: 'order-status',
+        orderId: updatedOrder.id,
+        orderCode: updatedOrder.orderCode,
+        previousStatus: order.status,
+        status: updatedOrder.status,
+        paymentStatus: updatedOrder.paymentStatus,
+        subtotal: breakdown.subtotal,
+        discountAmount: breakdown.discountAmount,
+        shippingFee: breakdown.shippingFee,
+        totalAmount: updatedOrder.totalAmount,
+        customerEmail: updatedOrder.customerEmail ?? null,
+        shippingAddress: updatedOrder.shippingAddress,
+        customer: updatedRecord.user ?? null,
+        branch: updatedRecord.branch ?? null,
+        updatedAt: updatedOrder.updatedAt,
+      });
+    }
 
     this.realtimeService.emitOrderUpdated({
       orderId: updatedOrder.id,
@@ -1085,13 +1460,17 @@ export class OrdersService {
       });
     }
 
-    if (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) {
+    if (
+      userRole === Role.ADMIN ||
+      userRole === Role.BRANCH_MANAGER ||
+      userRole === Role.STAFF
+    ) {
       const [enriched] = await this.attachCurrentBranchRemainingQty([
         updatedOrder,
       ]);
-      return enriched;
+      return this.enrichOrderSummary(enriched);
     }
 
-    return updatedOrder;
+    return this.enrichOrderSummary(updatedOrder);
   }
 }

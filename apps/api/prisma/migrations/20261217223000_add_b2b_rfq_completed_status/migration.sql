@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "B2bRfqStatus" ADD VALUE IF NOT EXISTS 'COMPLETED';

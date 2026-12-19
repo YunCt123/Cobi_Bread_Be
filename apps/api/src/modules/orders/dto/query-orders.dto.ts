@@ -24,6 +24,26 @@ export class QueryOrdersDto {
   branchId?: string;
 
   @ApiPropertyOptional({
+    description:
+      'Lọc đơn POS theo nhân viên bán (ADMIN/BRANCH_MANAGER); STAFF tự khóa theo chính mình',
+  })
+  @IsString()
+  @IsOptional()
+  staffId?: string;
+
+  @ApiPropertyOptional({
+    description: 'Chỉ lọc các đơn bán tại quầy POS (staffId != null)',
+  })
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return undefined;
+  })
+  @IsBoolean()
+  @IsOptional()
+  posOnly?: boolean;
+
+  @ApiPropertyOptional({
     description: 'Chỉ lọc các đơn hàng chưa gán chi nhánh (branchId = null)',
   })
   @Transform(({ value }) => {

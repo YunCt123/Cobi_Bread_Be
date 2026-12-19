@@ -1,5 +1,11 @@
-import { ConflictException, ValidationPipe } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  UnauthorizedException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { Role } from '@prisma/client';
+import bcrypt from 'bcrypt';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service.js';
 import { RegisterDto } from './dto/auth.dto.js';
@@ -10,6 +16,7 @@ describe('AuthService & RegisterDto (BE-3)', () => {
     user: {
       findUnique: ReturnType<typeof vi.fn>;
       create: ReturnType<typeof vi.fn>;
+      update: ReturnType<typeof vi.fn>;
     };
   };
   let jwtMock: {
@@ -21,6 +28,7 @@ describe('AuthService & RegisterDto (BE-3)', () => {
       user: {
         findUnique: vi.fn(),
         create: vi.fn(),
+        update: vi.fn(),
       },
     };
     jwtMock = {
@@ -109,5 +117,167 @@ describe('AuthService & RegisterDto (BE-3)', () => {
         fullName: 'Dup',
       }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it.each(['ADMIN', 'BRANCH_MANAGER', 'STAFF', 'B2B'])(
+    'public register should strip attempted role escalation (%s) and always create CUSTOMER',
+    async (attemptedRole) => {
+      const pipe = new ValidationPipe({ whitelist: true, transform: true });
+      const sanitized = (await pipe.transform(
+        {
+          email: 'hacker@cobibread.vn',
+          password: 'password123',
+          fullName: 'Public User',
+          role: attemptedRole,
+          branchId: 'branch-a',
+        },
+        { type: 'body', metatype: RegisterDto },
+      )) as Record<string, unknown>;
+
+      expect(sanitized.role).toBeUndefined();
+      expect(sanitized.branchId).toBeUndefined();
+
+      prismaMock.user.findUnique.mockResolvedValueOnce(null);
+      prismaMock.user.create.mockImplementationOnce(async ({ data }) => ({
+        id: 'user-safe',
+        email: data.email,
+        fullName: data.fullName,
+        phone: data.phone,
+        isActive: true,
+        addresses: null,
+        role: data.role,
+        branchId: null,
+        createdAt: new Date(),
+      }));
+
+      const res = await service.register(sanitized as unknown as RegisterDto);
+      expect(res.user.role).toBe(Role.CUSTOMER);
+      expect(prismaMock.user.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            role: Role.CUSTOMER,
+          }),
+        }),
+      );
+    },
+  );
+
+  it('login with valid temporary password should return mustChangePassword: true and reject expired temp password (>7 days)', async () => {
+    const passwordHash = await bcrypt.hash('TempPass!2026', 10);
+
+    // 1. Valid temp password (expires in future)
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'b2b-1',
+      email: 'partner@sunrise.vn',
+      passwordHash,
+      fullName: 'Trần B',
+      role: Role.B2B,
+      branchId: null,
+      isActive: true,
+      mustChangePassword: true,
+      tempPasswordExpiresAt: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000),
+      branch: null,
+    });
+
+    const loginRes = await service.login({
+      email: 'partner@sunrise.vn',
+      password: 'TempPass!2026',
+    });
+    expect(loginRes.mustChangePassword).toBe(true);
+    expect(jwtMock.signAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sub: 'b2b-1',
+        role: Role.B2B,
+        mustChangePassword: true,
+      }),
+    );
+
+    // 2. Expired temp password -> 401 UnauthorizedException
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'b2b-1',
+      email: 'partner@sunrise.vn',
+      passwordHash,
+      fullName: 'Trần B',
+      role: Role.B2B,
+      branchId: null,
+      isActive: true,
+      mustChangePassword: true,
+      tempPasswordExpiresAt: new Date(Date.now() - 1000),
+      branch: null,
+    });
+
+    await expect(
+      service.login({
+        email: 'partner@sunrise.vn',
+        password: 'TempPass!2026',
+      }),
+    ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('changePassword should clear mustChangePassword & tempPasswordExpiresAt and issue unlocked JWT', async () => {
+    const oldHash = await bcrypt.hash('TempPass!2026', 10);
+
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'b2b-1',
+      email: 'partner@sunrise.vn',
+      passwordHash: oldHash,
+      fullName: 'Trần B',
+      role: Role.B2B,
+      branchId: null,
+      isActive: true,
+      mustChangePassword: true,
+      tempPasswordExpiresAt: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
+      branch: null,
+    });
+    prismaMock.user.update.mockImplementationOnce(async ({ data }) => ({
+      id: 'b2b-1',
+      email: 'partner@sunrise.vn',
+      passwordHash: data.passwordHash,
+      fullName: 'Trần B',
+      role: Role.B2B,
+      branchId: null,
+      isActive: true,
+      mustChangePassword: data.mustChangePassword,
+      tempPasswordExpiresAt: data.tempPasswordExpiresAt,
+      branch: null,
+    }));
+
+    const changed = await service.changePassword('b2b-1', {
+      currentPassword: 'TempPass!2026',
+      newPassword: 'MyNewPassword#2026',
+    });
+
+    expect(changed.mustChangePassword).toBe(false);
+    expect(prismaMock.user.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'b2b-1' },
+        data: expect.objectContaining({
+          mustChangePassword: false,
+          tempPasswordExpiresAt: null,
+        }),
+      }),
+    );
+    expect(jwtMock.signAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sub: 'b2b-1',
+        mustChangePassword: false,
+      }),
+    );
+
+    // Same password -> 400
+    prismaMock.user.findUnique.mockResolvedValueOnce({
+      id: 'b2b-1',
+      email: 'partner@sunrise.vn',
+      passwordHash: oldHash,
+      isActive: true,
+      mustChangePassword: true,
+      tempPasswordExpiresAt: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000),
+    });
+    await expect(
+      service.changePassword('b2b-1', {
+        currentPassword: 'TempPass!2026',
+        newPassword: 'TempPass!2026',
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 });

@@ -1,0 +1,80 @@
+{
+  "name": "Cobi Bread - 06 B2B Account Provisioned Email",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "### 06. B2B Account Provisioned\nNhận webhook POST `/webhook/b2b-account-created` khi RFQ B2B được chốt (`WON` / duyệt) và gửi email SMTP thông tin đăng nhập + mật khẩu tạm (hiệu lực 7 ngày, bắt buộc đổi khi đăng nhập lần đầu).",
+        "height": 200,
+        "width": 440
+      },
+      "id": "note-b2b-account-created",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 120]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "b2b-account-created",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "webhook-b2b-account-created",
+      "name": "Webhook B2B Account Created",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 400],
+      "webhookId": "cobi-bread-b2b-account-created"
+    },
+    {
+      "parameters": {
+        "fromEmail": "yunct1234@gmail.com",
+        "toEmail": "={{ ($('Webhook B2B Account Created').item.json.body ?? $('Webhook B2B Account Created').item.json).email }}",
+        "subject": "={{ `[Cobi Bread B2B] Thông tin tài khoản đối tác doanh nghiệp — ${($('Webhook B2B Account Created').item.json.body ?? $('Webhook B2B Account Created').item.json).companyName || 'Đối tác B2B'}` }}",
+        "html": "={{ (() => {\n  const p = $('Webhook B2B Account Created').item.json.body ?? $('Webhook B2B Account Created').item.json;\n  return [\n    `<div style=\"font-family:Arial,sans-serif;max-width:600px;margin:0 auto;color:#222;\">`,\n    `  <h2 style=\"color:#b45309;\">🥐 Chào mừng đối tác B2B — ${p.companyName || 'Quý doanh nghiệp'}</h2>`,\n    `  <p>Xin chào <strong>${p.contactName || 'Quý đối tác'}</strong>,</p>`,\n    `  <p>Yêu cầu báo giá <strong>${p.rfqCode || ''}</strong> của quý doanh nghiệp đã được duyệt. Tài khoản B2B Cobi Bread của bạn đã sẵn sàng:</p>`,\n    `  <div style=\"background:#fffbeb;padding:14px 18px;border-radius:8px;margin:16px 0;border:1px solid #fde68a;line-height:1.7;\">`,\n    `    <div><strong>Email đăng nhập:</strong> ${p.email}</div>`,\n    `    <div><strong>Mật khẩu tạm:</strong> <code>${p.tempPassword}</code></div>`,\n    `    <div><strong>Hạn sử dụng mật khẩu tạm:</strong> ${p.expiresAtFormatted || p.expiresAt || ''} (${p.validDays || 7} ngày)</div>`,\n    `    <div><strong>Link đăng nhập:</strong> <a href=\"${p.loginUrl || 'http://localhost:3000/login'}\">${p.loginUrl || 'http://localhost:3000/login'}</a></div>`,\n    `  </div>`,\n    `  <p style=\"color:#92400e;\"><strong>Lưu ý bảo mật:</strong> Bạn bắt buộc phải đổi mật khẩu mới ngay trong lần đăng nhập đầu tiên trước khi sử dụng các chức năng khác của hệ thống.</p>`,\n    `  <p style=\"margin-top:20px;color:#666;font-size:13px;\">Trân trọng,<br/>Đội ngũ Cobi Bread B2B</p>`,\n    `</div>`\n  ].join('\\n');\n})() }}",
+        "options": {}
+      },
+      "id": "smtp-send-b2b-account",
+      "name": "Send B2B Welcome Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [560, 400],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "smtp": {
+          "id": "3GpnAFvn9977q3iL",
+          "name": "SMTP account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook B2B Account Created": {
+      "main": [
+        [
+          {
+            "node": "Send B2B Welcome Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    },
+    {
+      "name": "b2b-provisioning"
+    }
+  ]
+}

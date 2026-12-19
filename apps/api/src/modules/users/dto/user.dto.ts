@@ -19,7 +19,7 @@ import { Role } from '@prisma/client';
 export class QueryUsersDto {
   @ApiPropertyOptional({ enum: Role })
   @IsEnum(Role, {
-    message: 'role phải là ADMIN, BRANCH_MANAGER hoặc CUSTOMER',
+    message: 'role phải là ADMIN, BRANCH_MANAGER, STAFF, B2B hoặc CUSTOMER',
   })
   @IsOptional()
   role?: Role;
@@ -80,7 +80,7 @@ export class CreateUserDto {
     example: Role.BRANCH_MANAGER,
   })
   @IsEnum(Role, {
-    message: 'role phải là ADMIN, BRANCH_MANAGER hoặc CUSTOMER',
+    message: 'role phải là ADMIN, BRANCH_MANAGER, STAFF, B2B hoặc CUSTOMER',
   })
   @IsOptional()
   role?: Role;
@@ -138,6 +138,39 @@ export class UpdateUserBranchDto {
   @IsString()
   @IsNotEmpty({ message: 'branchId không được để trống' })
   branchId!: string;
+}
+
+export class UpdateUserDto {
+  @ApiPropertyOptional({ example: 'Nguyễn Văn A' })
+  @IsString()
+  @IsNotEmpty({ message: 'Họ tên không được để trống' })
+  @IsOptional()
+  fullName?: string;
+
+  @ApiPropertyOptional({ example: '0903456789', nullable: true })
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsString()
+  phone?: string | null;
+
+  @ApiPropertyOptional({ enum: Role, example: Role.STAFF })
+  @IsEnum(Role, {
+    message: 'role phải là ADMIN, BRANCH_MANAGER, STAFF, B2B hoặc CUSTOMER',
+  })
+  @IsOptional()
+  role?: Role;
+
+  @ApiPropertyOptional({
+    example: '7def3842-0cc6-4acf-8f23-dbafc5626786',
+    nullable: true,
+  })
+  @ValidateIf((_, value) => value !== undefined && value !== null)
+  @IsString()
+  branchId?: string | null;
+
+  @ApiPropertyOptional({ example: true })
+  @IsBoolean({ message: 'isActive phải là kiểu boolean' })
+  @IsOptional()
+  isActive?: boolean;
 }
 
 export class UpdateProfileDto {

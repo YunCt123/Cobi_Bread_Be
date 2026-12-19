@@ -4,10 +4,12 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import {
+  DeliveryType,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
   Role,
+  StorageType,
 } from '@prisma/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PaymentsService } from './payments.service.js';
@@ -18,9 +20,14 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
   let vnpayService: VnpayService;
   let paymentsService: PaymentsService;
   let prismaMock: {
+    $transaction: ReturnType<typeof vi.fn>;
+    inventoryBatch: {
+      findMany: ReturnType<typeof vi.fn>;
+    };
     order: {
       findUnique: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
+      updateMany: ReturnType<typeof vi.fn>;
     };
   };
   let realtimeMock: { emitOrderUpdated: ReturnType<typeof vi.fn> };
@@ -39,9 +46,16 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
     process.env = { ...originalEnv };
     vnpayService = new VnpayService();
     prismaMock = {
+      $transaction: vi.fn(async (cb: (tx: typeof prismaMock) => Promise<any>) =>
+        cb(prismaMock),
+      ),
+      inventoryBatch: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
       order: {
         findUnique: vi.fn(),
         update: vi.fn(),
+        updateMany: vi.fn(),
       },
     };
     realtimeMock = {
@@ -228,12 +242,38 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
       status: OrderStatus.PENDING,
       paymentMethod: PaymentMethod.BANK_TRANSFER,
       paymentStatus: PaymentStatus.UNPAID,
+      deliveryType: DeliveryType.EXPRESS_NOW,
+      discountAmount: 0,
+      shippingFee: 25000,
       totalAmount: 150000,
+      items: [
+        {
+          productId: 'prod-1',
+          quantity: 5,
+          unitPrice: 25000,
+          product: {
+            id: 'prod-1',
+            name: 'Bánh Mì Kem Tươi',
+            storageType: StorageType.FRESH,
+          },
+        },
+      ],
       paymentReference: null,
       paidAt: null,
+      createdAt: new Date('2026-12-10T07:00:00.000Z'),
       customerEmail: 'cust@example.com',
-      shippingAddress: { address: 'Q7' },
-      branch: { id: 'branch-q7', name: 'Cobi Tower' },
+      shippingAddress: {
+        recipientName: 'An',
+        phone: '0909',
+        address: 'Q7',
+      },
+      note: null,
+      branch: {
+        id: 'branch-q7',
+        name: 'Cobi Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái',
+      },
       user: { id: 'cust-1', fullName: 'An', email: 'cust@example.com', phone: '0909' },
     };
 
@@ -267,18 +307,25 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
       RspCode: '00',
       Message: 'Confirm Success',
     });
-    expect(prismaMock.order.update).not.toHaveBeenCalled();
+    expect(prismaMock.order.updateMany).not.toHaveBeenCalled();
+    expect(n8nMock.emit).not.toHaveBeenCalled();
 
-    // 5. Success (vnp_ResponseCode = '00') -> update PAID + emit realtime & n8n -> RspCode 00
-    prismaMock.order.findUnique.mockResolvedValueOnce(unpaidOrder);
-    prismaMock.order.update.mockResolvedValueOnce({
+    // 5. Success (vnp_ResponseCode = '00') -> atomic UNPAID -> PAID + emit order-created (1 lần) & order-status -> RspCode 00
+    const paidOrderSnapshot = {
       ...unpaidOrder,
       status: OrderStatus.PAID,
       paymentStatus: PaymentStatus.PAID,
       paidAt: new Date('2026-12-10T07:05:00.000Z'),
       paymentReference: 'VNP142536',
       updatedAt: new Date('2026-12-10T07:05:00.000Z'),
-    });
+    };
+    prismaMock.order.findUnique
+      .mockResolvedValueOnce(unpaidOrder)
+      .mockResolvedValueOnce(paidOrderSnapshot);
+    prismaMock.order.updateMany.mockResolvedValueOnce({ count: 1 });
+    prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { productId: 'prod-1', quantity: 9 },
+    ]);
     const ipnSuccessParams = buildSignedIpn({
       vnp_TxnRef: 'CB-20261210-1234_3',
       vnp_Amount: '15000000',
@@ -292,9 +339,12 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
       RspCode: '00',
       Message: 'Confirm Success',
     });
-    expect(prismaMock.order.update).toHaveBeenCalledWith(
+    expect(prismaMock.order.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { id: 'order-1' },
+        where: expect.objectContaining({
+          id: 'order-1',
+          paymentStatus: PaymentStatus.UNPAID,
+        }),
         data: expect.objectContaining({
           paymentStatus: PaymentStatus.PAID,
           status: OrderStatus.PAID,
@@ -304,15 +354,43 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
     );
     expect(realtimeMock.emitOrderUpdated).toHaveBeenCalledTimes(1);
     expect(n8nMock.emit).toHaveBeenCalledWith(
+      'order-created',
+      expect.objectContaining({
+        event: 'order-created',
+        orderId: 'order-1',
+        orderCode: 'CB-20261210-1234',
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentStatus: PaymentStatus.PAID,
+        subtotal: 125000,
+        discountAmount: 0,
+        shippingFee: 25000,
+        totalAmount: 150000,
+        totalItems: 5,
+        hasFreshItems: true,
+        items: [
+          expect.objectContaining({
+            productId: 'prod-1',
+            name: 'Bánh Mì Kem Tươi',
+            quantity: 5,
+            remainingBranchStock: 9,
+          }),
+        ],
+      }),
+    );
+    expect(n8nMock.emit).toHaveBeenCalledWith(
       'order-status',
       expect.objectContaining({
         orderCode: 'CB-20261210-1234',
         paymentStatus: PaymentStatus.PAID,
         paymentReference: 'VNP142536',
+        subtotal: 125000,
+        discountAmount: 0,
+        shippingFee: 25000,
+        totalAmount: 150000,
       }),
     );
 
-    // 6. Duplicate IPN call -> RspCode 02 (idempotent, NO extra DB update or event!)
+    // 6. Duplicate IPN call (sequential) -> RspCode 02 (idempotent, NO extra DB update or webhook!)
     prismaMock.order.findUnique.mockResolvedValueOnce({
       ...unpaidOrder,
       status: OrderStatus.PAID,
@@ -324,7 +402,23 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
       RspCode: '02',
       Message: 'Order already confirmed',
     });
-    expect(prismaMock.order.update).toHaveBeenCalledTimes(1);
+    expect(prismaMock.order.updateMany).toHaveBeenCalledTimes(1);
+    expect(realtimeMock.emitOrderUpdated).toHaveBeenCalledTimes(1);
+    expect(
+      n8nMock.emit.mock.calls.filter((c) => c[0] === 'order-created'),
+    ).toHaveLength(1);
+
+    // 7. Concurrent duplicate IPN race (findUnique saw UNPAID, but atomic updateMany returns count: 0) -> RspCode 02, NO extra webhook!
+    prismaMock.order.findUnique.mockResolvedValueOnce(unpaidOrder);
+    prismaMock.order.updateMany.mockResolvedValueOnce({ count: 0 });
+    const raceRes = await paymentsService.handleVnpayIpn(ipnSuccessParams);
+    expect(raceRes).toEqual({
+      RspCode: '02',
+      Message: 'Order already confirmed',
+    });
+    expect(
+      n8nMock.emit.mock.calls.filter((c) => c[0] === 'order-created'),
+    ).toHaveLength(1);
     expect(realtimeMock.emitOrderUpdated).toHaveBeenCalledTimes(1);
   });
 

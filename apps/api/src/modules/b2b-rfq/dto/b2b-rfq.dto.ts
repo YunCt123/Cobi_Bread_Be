@@ -149,3 +149,13 @@ export class UpdateB2bRfqStatusDto {
   @MaxLength(2000)
   adminNote?: string;
 }
+
+export class ApproveB2bRfqDto {
+  @ApiPropertyOptional({
+    example: 'Đã chốt hợp đồng B2B và cấp tài khoản doanh nghiệp.',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  adminNote?: string;
+}

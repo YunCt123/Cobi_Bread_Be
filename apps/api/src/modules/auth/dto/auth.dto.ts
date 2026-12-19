@@ -40,3 +40,16 @@ export class LoginDto {
   @IsNotEmpty({ message: 'Mật khẩu không được để trống' })
   password!: string;
 }
+
+export class ChangePasswordDto {
+  @ApiProperty({ example: 'TempPass!234' })
+  @IsString()
+  @IsNotEmpty({ message: 'Mật khẩu hiện tại không được để trống' })
+  currentPassword!: string;
+
+  @ApiProperty({ example: 'NewStrongPass#2026', minLength: 8 })
+  @IsString()
+  @MinLength(8, { message: 'Mật khẩu mới phải có ít nhất 8 ký tự' })
+  @MaxLength(128)
+  newPassword!: string;
+}
