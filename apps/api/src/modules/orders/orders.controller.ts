@@ -15,7 +15,7 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { JwtService } from '@nestjs/jwt';
-import { Role } from '@prisma/client';
+import { PaymentMethod, Role } from '@prisma/client';
 import { OrdersService } from './orders.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
@@ -55,7 +55,7 @@ export class OrdersController {
       const token = authHeader.substring(7);
       let decoded: any = null;
       try {
-        decoded = this.jwtService.decode(token);
+        decoded = await this.jwtService.verifyAsync(token);
       } catch {
         decoded = null;
       }
@@ -67,7 +67,12 @@ export class OrdersController {
       userId = decoded?.sub ?? decoded?.userId ?? null;
     }
 
-    return this.ordersService.createOrder(dto, userId);
+    const created = await this.ordersService.createOrder(dto, userId);
+    if (created.paymentMethod === PaymentMethod.VIETQR) {
+      const vietQr = await this.paymentsService.getVietQrForOrder(created);
+      return { ...created, vietQr };
+    }
+    return created;
   }
 
   @Get('my-orders')

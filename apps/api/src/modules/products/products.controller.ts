@@ -38,24 +38,22 @@ export class ProductsController {
     private readonly jwtService: JwtService,
   ) {}
 
-  private async isPrivilegedRequest(req: Request): Promise<boolean> {
+  private async getViewerRole(req: Request): Promise<Role | null> {
     const authHeader = req.headers.authorization;
     if (
       !authHeader ||
       typeof authHeader !== 'string' ||
       !authHeader.startsWith('Bearer ')
     ) {
-      return false;
+      return null;
     }
 
     try {
       const token = authHeader.substring(7);
       const payload = await this.jwtService.verifyAsync<{ role?: Role }>(token);
-      return (
-        payload?.role === Role.ADMIN || payload?.role === Role.BRANCH_MANAGER
-      );
+      return payload?.role ?? null;
     } catch {
-      return false;
+      return null;
     }
   }
 
@@ -65,23 +63,29 @@ export class ProductsController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách sản phẩm cho Admin/Manager (bao gồm tồn kho quantity & sản phẩm ẩn)',
+      'Danh sách sản phẩm cho Admin/Manager (bao gồm tồn kho quantity, wholesalePrice & sản phẩm ẩn)',
   })
   async findAllAdmin(@Query() query: QueryProductDto) {
     return this.productsService.findAll(query, {
       includeQuantity: true,
       includeInactive: true,
+      viewerRole: Role.ADMIN,
     });
   }
 
   @Get()
   @ApiOperation({
     summary:
-      'Danh sách sản phẩm Storefront (ẩn quantity đối với khách, hiện quantity nếu có token ADMIN/BRANCH_MANAGER)',
+      'Danh sách sản phẩm Storefront (ẩn quantity & wholesalePrice đối với khách lẻ/công khai; trả giá sỉ cho tài khoản B2B)',
   })
   async findAll(@Query() query: QueryProductDto, @Req() req: Request) {
-    const includeQuantity = await this.isPrivilegedRequest(req);
-    return this.productsService.findAll(query, { includeQuantity });
+    const viewerRole = await this.getViewerRole(req);
+    const includeQuantity =
+      viewerRole === Role.ADMIN || viewerRole === Role.BRANCH_MANAGER;
+    return this.productsService.findAll(query, {
+      includeQuantity,
+      viewerRole,
+    });
   }
 
   @Post('branch-availability')
@@ -106,7 +110,7 @@ export class ProductsController {
   @Get(':slug')
   @ApiOperation({
     summary:
-      'Chi tiết sản phẩm theo slug (?lang=vi|en, ẩn quantity đối với khách)',
+      'Chi tiết sản phẩm theo slug (?lang=vi|en, ẩn quantity & giá sỉ đối với khách lẻ; hiện giá sỉ cho B2B)',
   })
   @ApiQuery({ name: 'lang', required: false, enum: ['vi', 'en'] })
   async findBySlug(
@@ -114,8 +118,15 @@ export class ProductsController {
     @Req() req: Request,
     @Query('lang') lang?: string,
   ) {
-    const includeQuantity = await this.isPrivilegedRequest(req);
-    return this.productsService.findBySlug(slug, lang, includeQuantity);
+    const viewerRole = await this.getViewerRole(req);
+    const includeQuantity =
+      viewerRole === Role.ADMIN || viewerRole === Role.BRANCH_MANAGER;
+    return this.productsService.findBySlug(
+      slug,
+      lang,
+      includeQuantity,
+      viewerRole,
+    );
   }
 
   @Post()

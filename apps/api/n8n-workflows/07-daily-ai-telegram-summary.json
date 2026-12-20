@@ -1,0 +1,552 @@
+{
+  "name": "Cobi Bread - 07 Daily AI Revenue & Inventory Telegram Summary",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 07. Daily AI Revenue & Inventory Summary (Telegram)\nChạy tự động lúc **07:30 sáng mỗi ngày** (múi giờ `Asia/Ho_Chi_Minh`).\n\n1. **Chống gửi trùng**: Mỗi ngày chỉ gửi 1 bản theo `reportDate` (lưu trong `staticData` + kiểm tra BE). Chạy lại không có `force=true` sẽ tự bỏ qua; muốn gửi thử chủ động truyền `{\"force\": true}`.\n2. **Cấu hình khóa bảo mật**: Trên giao diện n8n, gắn credential `Header Auth` (`x-n8n-api-key`) cho 2 node HTTP gọi BE, và điền `GEMINI_API_KEY` (free tier) trong cấu hình môi trường BE.\n3. **Suy giảm nhẹ nhàng**: Nếu Gemini chưa cấu hình key, hết quota hoặc lỗi mạng, workflow tự động gửi bản số liệu thô (`rawFallbackMessage`) lên Telegram.",
+        "height": 250,
+        "width": 480
+      },
+      "id": "note-07-daily-ai-summary",
+      "name": "Workflow Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [120, 60]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 7 * * *"
+            }
+          ]
+        }
+      },
+      "id": "trigger-07-daily-730",
+      "name": "Daily 07:30 VN Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [140, 360]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "daily-ai-summary-trigger",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-07-manual-test",
+      "name": "Webhook Manual Test Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [140, 560],
+      "webhookId": "cobi-bread-07-daily-ai-summary"
+    },
+    {
+      "parameters": {
+        "jsCode": "const incoming = $input.first()?.json ?? {};\nconst isWebhook = Boolean(incoming.headers || incoming.body || incoming.webhookUrl);\nconst body = (incoming.body && typeof incoming.body === 'object') ? incoming.body : {};\nconst headers = (incoming.headers && typeof incoming.headers === 'object') ? incoming.headers : {};\n\nconst force = body.force === true || body.force === 'true';\nconst vnOffsetMs = 7 * 60 * 60 * 1000;\nconst defaultYesterday = new Date(Date.now() + vnOffsetMs - 86400000).toISOString().slice(0, 10);\nconst targetDate = (typeof body.date === 'string' && /^\\d{4}-\\d{2}-\\d{2}$/.test(body.date)) ? body.date : defaultYesterday;\n\nlet envApiBase = '';\nlet envApiKey = '';\ntry {\n  if (typeof $env !== 'undefined') {\n    envApiBase = $env.COBI_API_BASE_URL || '';\n    envApiKey = $env.N8N_API_KEY || '';\n  }\n} catch {\n  // $env access disabled in n8n sandbox; falls back to Header Auth credential or forwarded header\n}\n\nconst apiBaseUrl = envApiBase || 'http://host.docker.internal:3001';\nconst apiKeyHeader = headers['x-n8n-api-key'] || headers['X-N8N-API-KEY'] || envApiKey || '';\n\nconst staticData = $getWorkflowStaticData('global');\nconst alreadySentInN8n = Boolean(staticData.lastSentReportDate === targetDate && !force);\n\nreturn [{\n  json: {\n    isWebhook,\n    force,\n    targetDate,\n    apiBaseUrl,\n    apiKeyHeader,\n    alreadySentInN8n,\n    lastSentReportDate: staticData.lastSentReportDate || null,\n    lastSentAt: staticData.lastSentAt || null\n  }\n}];"
+      },
+      "id": "code-07-prepare-dedup",
+      "name": "Prepare & Check Daily Dedup",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 460]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-07-already-sent",
+              "leftValue": "={{ $json.alreadySentInN8n }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-07-already-sent",
+      "name": "Already Sent Today?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [640, 460]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.apiBaseUrl + '/ai/daily-brief' }}",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "date",
+              "value": "={{ $json.targetDate }}"
+            },
+            {
+              "name": "includeAi",
+              "value": "false"
+            },
+            {
+              "name": "claimSend",
+              "value": "true"
+            },
+            {
+              "name": "force",
+              "value": "={{ $json.force ? 'true' : 'false' }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-n8n-api-key",
+              "value": "={{ $json.apiKeyHeader }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "http-07-fetch-brief",
+      "name": "Fetch Yesterday Metrics",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [900, 520],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-07-should-send",
+              "leftValue": "={{ $json.shouldSend }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-07-should-send",
+      "name": "Should Send Today?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 440]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Prepare & Check Daily Dedup').first().json.apiBaseUrl + '/ai/daily-brief/summarize' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-n8n-api-key",
+              "value": "={{ $('Prepare & Check Daily Dedup').first().json.apiKeyHeader }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  reportDate: $json.reportDate,\n  force: $('Prepare & Check Daily Dedup').first().json.force,\n  summary: $json.summary,\n  byBranch: $json.byBranch,\n  bySource: $json.bySource,\n  topProducts: $json.topProducts,\n  staleUnpaidOrders: $json.staleUnpaidOrders,\n  inventoryAlerts: $json.inventoryAlerts,\n  rawFallbackMessage: $json.rawFallbackMessage\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "http-07-call-gemini",
+      "name": "Generate AI Summary (Gemini Free Tier)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1400, 400],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const prep = $('Prepare & Check Daily Dedup').first().json;\nconst metrics = $('Fetch Yesterday Metrics').first().json;\nconst aiRes = $input.first()?.json ?? {};\n\nconst hasAiSummary = aiRes.aiStatus === 'ok' && typeof aiRes.telegramHtmlMessage === 'string' && aiRes.telegramHtmlMessage.trim().length > 0;\nconst finalTelegramHtml = hasAiSummary ? aiRes.telegramHtmlMessage : metrics.rawFallbackMessage;\n\nreturn [{\n  json: {\n    isWebhook: prep.isWebhook,\n    force: prep.force,\n    reportDate: metrics.reportDate || prep.targetDate,\n    deliveryMode: hasAiSummary ? 'ai_summary' : 'raw_fallback',\n    aiStatus: aiRes.aiStatus || 'degraded',\n    aiReason: aiRes.reason || null,\n    summary: metrics.summary,\n    finalTelegramHtml\n  }\n}];"
+      },
+      "id": "code-07-compose-message",
+      "name": "Compose Telegram Message (AI or Raw Fallback)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1660, 400]
+    },
+    {
+      "parameters": {
+        "chatId": "7873467744",
+        "text": "={{ $json.finalTelegramHtml }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "id": "telegram-07-send-summary",
+      "name": "Send Morning Summary via Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1920, 400],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "credentials": {
+        "telegramApi": {
+          "id": "5XLxMDZDDHFmHvCF",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const composed = $('Compose Telegram Message (AI or Raw Fallback)').first().json;\nconst staticData = $getWorkflowStaticData('global');\nstaticData.lastSentReportDate = composed.reportDate;\nstaticData.lastSentAt = new Date().toISOString();\n\nreturn [{\n  json: {\n    ok: true,\n    skippedDuplicate: false,\n    isWebhook: composed.isWebhook,\n    reportDate: composed.reportDate,\n    deliveryMode: composed.deliveryMode,\n    aiStatus: composed.aiStatus,\n    aiReason: composed.aiReason,\n    summary: composed.summary,\n    sentTelegramMessage: composed.finalTelegramHtml,\n    sentAt: staticData.lastSentAt\n  }\n}];"
+      },
+      "id": "code-07-record-sent",
+      "name": "Record Sent Date (Dedup)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2160, 400]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-07-is-webhook-sent",
+              "leftValue": "={{ $json.isWebhook }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-07-is-webhook-sent",
+      "name": "Is Webhook (Sent)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [2400, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  ok: true,\n  skippedDuplicate: false,\n  reportDate: $json.reportDate,\n  deliveryMode: $json.deliveryMode,\n  aiStatus: $json.aiStatus,\n  summary: $json.summary,\n  sentTelegramMessage: $json.sentTelegramMessage,\n  sentAt: $json.sentAt\n} }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-07-sent-ok",
+      "name": "Respond 200 Sent",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2640, 380]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-07-is-webhook-dup",
+              "leftValue": "={{ $('Prepare & Check Daily Dedup').first().json.isWebhook }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-07-is-webhook-dup",
+      "name": "Is Webhook (Duplicate)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 220]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  ok: true,\n  skippedDuplicate: true,\n  reportDate: $('Prepare & Check Daily Dedup').first().json.targetDate,\n  message: 'Báo cáo ngày này đã được gửi trước đó. Truyền force=true nếu muốn chạy thử gửi lại.'\n} }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respond-07-skipped-dup",
+      "name": "Respond 200 Skipped Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1400, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-07-is-webhook-err",
+              "leftValue": "={{ $('Prepare & Check Daily Dedup').first().json.isWebhook }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-07-is-webhook-err",
+      "name": "Is Webhook (Fetch Error)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1140, 660]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ {\n  error: 'daily_brief_fetch_failed',\n  message: $json.error?.message || $json.message || 'Không lấy được số liệu từ BE (kiểm tra x-n8n-api-key hoặc kết nối BE)'\n} }}",
+        "options": {
+          "responseCode": "={{ /401|unauthorized/i.test(String($json.error?.message || $json.message || '')) ? 401 : 502 }}"
+        }
+      },
+      "id": "respond-07-fetch-err",
+      "name": "Respond Fetch Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1400, 640]
+    }
+  ],
+  "connections": {
+    "Daily 07:30 VN Trigger": {
+      "main": [
+        [
+          {
+            "node": "Prepare & Check Daily Dedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook Manual Test Trigger": {
+      "main": [
+        [
+          {
+            "node": "Prepare & Check Daily Dedup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare & Check Daily Dedup": {
+      "main": [
+        [
+          {
+            "node": "Already Sent Today?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Already Sent Today?": {
+      "main": [
+        [
+          {
+            "node": "Is Webhook (Duplicate)?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fetch Yesterday Metrics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Yesterday Metrics": {
+      "main": [
+        [
+          {
+            "node": "Should Send Today?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is Webhook (Fetch Error)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Should Send Today?": {
+      "main": [
+        [
+          {
+            "node": "Generate AI Summary (Gemini Free Tier)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is Webhook (Duplicate)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate AI Summary (Gemini Free Tier)": {
+      "main": [
+        [
+          {
+            "node": "Compose Telegram Message (AI or Raw Fallback)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose Telegram Message (AI or Raw Fallback)": {
+      "main": [
+        [
+          {
+            "node": "Send Morning Summary via Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Morning Summary via Telegram": {
+      "main": [
+        [
+          {
+            "node": "Record Sent Date (Dedup)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Sent Date (Dedup)": {
+      "main": [
+        [
+          {
+            "node": "Is Webhook (Sent)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is Webhook (Sent)?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Is Webhook (Duplicate)?": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Skipped Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Is Webhook (Fetch Error)?": {
+      "main": [
+        [
+          {
+            "node": "Respond Fetch Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Ho_Chi_Minh"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "cobi-bread"
+    },
+    {
+      "name": "ai-automation"
+    }
+  ]
+}

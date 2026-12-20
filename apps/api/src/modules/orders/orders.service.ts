@@ -7,6 +7,7 @@ import {
 import {
   BatchStatus,
   DeliveryType,
+  OrderSource,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -16,6 +17,11 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
+import { calculateQrPaymentExpiresAt } from '../payments/payments.service.js';
+import {
+  inferOrderSource,
+  resolveEffectiveUnitPriceForRole,
+} from '../products/product-pricing.helper.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { CreatePosOrderDto } from './dto/create-pos-order.dto.js';
@@ -108,6 +114,7 @@ export class OrdersService {
     branchName: string,
     items: Array<{ productId: string; quantity: number }>,
     now: Date,
+    buyerRole?: Role | null,
   ) {
     // Gộp số lượng nếu client gửi trùng productId
     const itemQuantityMap = new Map<string, number>();
@@ -166,6 +173,11 @@ export class OrdersService {
         );
       }
 
+      const effectiveUnitPrice = resolveEffectiveUnitPriceForRole(
+        product,
+        buyerRole,
+      );
+
       let remainingToDeduct = requestedQuantity;
       for (const batch of availableBatches) {
         if (remainingToDeduct <= 0) break;
@@ -180,7 +192,7 @@ export class OrdersService {
           productId,
           batchId: batch.id,
           quantity: deductAmount,
-          unitPrice: product.price,
+          unitPrice: effectiveUnitPrice,
         });
 
         remainingToDeduct -= deductAmount;
@@ -199,8 +211,8 @@ export class OrdersService {
         productId,
         name: product.name,
         quantity: requestedQuantity,
-        unitPrice: product.price,
-        lineTotal: requestedQuantity * product.price,
+        unitPrice: effectiveUnitPrice,
+        lineTotal: requestedQuantity * effectiveUnitPrice,
         storageType: product.storageType,
         remainingBranchStock: availableQty - requestedQuantity,
       });
@@ -247,6 +259,36 @@ export class OrdersService {
         );
       }
 
+      // 1b. Xác định role thực tế của tài khoản đặt hàng từ DB để áp giá sỉ B2B chính xác ở BE
+      let buyerRole: Role | null = null;
+      if (userId && (tx as any).user?.findUnique) {
+        const buyer = await tx.user.findUnique({
+          where: { id: userId },
+          select: { id: true, role: true, isActive: true },
+        });
+        if (buyer && buyer.isActive === false) {
+          throw new ForbiddenException(
+            'Tài khoản của bạn đang bị khóa, không thể đặt hàng',
+          );
+        }
+        buyerRole = buyer?.role ?? null;
+      }
+      const orderSource =
+        buyerRole === Role.B2B ? OrderSource.B2B : OrderSource.RETAIL;
+
+      // 1c. Đơn VIETQR: chi nhánh phải đã bật cấu hình QR ngân hàng, nếu không từ chối rõ ràng
+      if (dto.paymentMethod === PaymentMethod.VIETQR) {
+        const qrConfig = await tx.branchPaymentConfig.findUnique({
+          where: { branchId: normalizedBranchId },
+          select: { isEnabled: true },
+        });
+        if (!qrConfig || !qrConfig.isEnabled) {
+          throw new BadRequestException(
+            `Chi nhánh '${branch.name}' chưa bật thanh toán QR ngân hàng, vui lòng chọn phương thức khác hoặc chi nhánh khác`,
+          );
+        }
+      }
+
       // 2. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
       const fefoResult = await this.deductAvailableBatchesFefo(
         tx,
@@ -254,6 +296,7 @@ export class OrdersService {
         branch.name,
         dto.items,
         now,
+        buyerRole,
       );
       const orderItemsToCreate = fefoResult.orderItemsToCreate;
       webhookItems = fefoResult.webhookItems;
@@ -281,11 +324,24 @@ export class OrdersService {
       // endpoint payment webhook sẽ đối chiếu orderCode và chuyển paymentStatus -> PAID.
       const paymentStatus = PaymentStatus.UNPAID;
 
+      // Chính sách hết hạn đơn QR: 2h nếu có bánh tươi, 24h nếu chỉ đông lạnh/khô
+      const paymentExpiresAt =
+        dto.paymentMethod === PaymentMethod.VIETQR
+          ? calculateQrPaymentExpiresAt(
+              fefoResult.webhookItems.some(
+                (it) => it.storageType === StorageType.FRESH,
+              ),
+              now,
+            )
+          : null;
+
       return tx.order.create({
         data: {
           orderCode,
           userId: userId ?? null,
           branchId: normalizedBranchId,
+          source: orderSource,
+          paymentExpiresAt,
           status: OrderStatus.PENDING,
           paymentMethod: dto.paymentMethod,
           paymentStatus,
@@ -337,8 +393,11 @@ export class OrdersService {
     });
 
     // Chỉ bắn webhook order-created ngay khi tạo đối với đơn COD / CASH.
-    // Đơn BANK_TRANSFER (VNPAY / chuyển khoản) chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
-    if (createdOrder.paymentMethod !== PaymentMethod.BANK_TRANSFER) {
+    // Đơn BANK_TRANSFER / VIETQR chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
+    if (
+      createdOrder.paymentMethod !== PaymentMethod.BANK_TRANSFER &&
+      createdOrder.paymentMethod !== PaymentMethod.VIETQR
+    ) {
       await this.n8nService.emit(
         'order-created',
         buildOrderCreatedWebhookPayload({
@@ -447,6 +506,7 @@ export class OrdersService {
           userId: null,
           staffId: staffUserId,
           branchId: staffBranchId,
+          source: OrderSource.POS,
           status: OrderStatus.DELIVERED,
           paymentMethod: dto.paymentMethod ?? PaymentMethod.CASH,
           paymentStatus: PaymentStatus.PAID,
@@ -543,10 +603,15 @@ export class OrdersService {
   }
 
   async getMyOrders(userId: string) {
-    return this.prisma.order.findMany({
+    const orders = await this.prisma.order.findMany({
       where: { userId },
       orderBy: { createdAt: 'desc' },
       include: {
+        user: {
+          select: {
+            role: true,
+          },
+        },
         items: {
           include: {
             product: {
@@ -579,12 +644,26 @@ export class OrdersService {
         },
       },
     });
+    return orders.map((o) => ({
+      ...o,
+      source: inferOrderSource({
+        source: (o as any).source,
+        staffId: (o as any).staffId,
+        userRole: (o as any).user?.role,
+      }),
+    }));
   }
 
   private enrichOrderSummary<
     T extends {
+      source?: OrderSource | null;
+      staffId?: string | null;
       shippingAddress?: unknown;
-      user?: { fullName?: string | null; phone?: string | null } | null;
+      user?: {
+        fullName?: string | null;
+        phone?: string | null;
+        role?: Role | null;
+      } | null;
       staff?: { id?: string; fullName?: string | null; email?: string | null } | null;
       items?: Array<{
         quantity: number;
@@ -605,6 +684,11 @@ export class OrdersService {
       shipping.phone ?? shipping.phoneNumber ?? order.user?.phone ?? '',
     );
     const staffName = order.staff?.fullName ?? null;
+    const source = inferOrderSource({
+      source: order.source,
+      staffId: order.staffId,
+      userRole: order.user?.role,
+    });
 
     const items = (order.items ?? []).map((item) => ({
       ...item,
@@ -615,6 +699,7 @@ export class OrdersService {
 
     return {
       ...order,
+      source,
       customerName,
       customerPhone,
       staffName,
@@ -667,8 +752,12 @@ export class OrdersService {
       }
     } else if (query.unassignedOnly) {
       baseWhere.branchId = null;
-    } else if (query.branchId) {
-      baseWhere.branchId = query.branchId;
+    } else if (
+      query.branchId &&
+      query.branchId.trim() !== '' &&
+      query.branchId.trim().toLowerCase() !== 'all'
+    ) {
+      baseWhere.branchId = query.branchId.trim();
     }
 
     const where: Prisma.OrderWhereInput = { ...baseWhere };
@@ -693,6 +782,10 @@ export class OrdersService {
       where.status = query.status;
     } else if (query.statusGroup && statusGroups[query.statusGroup]) {
       where.status = { in: statusGroups[query.statusGroup] };
+    }
+
+    if (query.source) {
+      where.source = query.source;
     }
 
     const search = query.search?.trim();
@@ -766,6 +859,7 @@ export class OrdersService {
             email: true,
             fullName: true,
             phone: true,
+            role: true,
           },
         },
         staff: {
@@ -786,9 +880,14 @@ export class OrdersService {
       return data;
     }
 
-    const [statusGroupRows, pendingRows] = await Promise.all([
+    const [statusGroupRows, sourceGroupRows, pendingRows] = await Promise.all([
       this.prisma.order.groupBy({
         by: ['status'],
+        where: baseWhere,
+        _count: { _all: true },
+      }),
+      this.prisma.order.groupBy({
+        by: ['source'],
         where: baseWhere,
         _count: { _all: true },
       }),
@@ -801,6 +900,8 @@ export class OrdersService {
     ]);
     const countOf = (status: OrderStatus) =>
       statusGroupRows.find((g) => g.status === status)?._count._all ?? 0;
+    const countOfSource = (src: OrderSource) =>
+      sourceGroupRows.find((g) => g.source === src)?._count._all ?? 0;
 
     return {
       data,
@@ -818,6 +919,12 @@ export class OrdersService {
           SHIPPING_GROUP: countOf(OrderStatus.SHIPPING),
           COMPLETED_GROUP: countOf(OrderStatus.DELIVERED),
           CANCELLED_GROUP: countOf(OrderStatus.CANCELLED),
+        },
+        sourceCounts: {
+          ALL: sourceGroupRows.reduce((sum, g) => sum + g._count._all, 0),
+          RETAIL: countOfSource(OrderSource.RETAIL),
+          POS: countOfSource(OrderSource.POS),
+          B2B: countOfSource(OrderSource.B2B),
         },
         pendingOrders: pendingRows,
       },
@@ -846,6 +953,7 @@ export class OrdersService {
             email: true,
             fullName: true,
             phone: true,
+            role: true,
           },
         },
         staff: {
@@ -1133,7 +1241,8 @@ export class OrdersService {
 
     const isManualBankTransferPaidConfirm =
       (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) &&
-      order.paymentMethod === PaymentMethod.BANK_TRANSFER &&
+      (order.paymentMethod === PaymentMethod.BANK_TRANSFER ||
+        order.paymentMethod === PaymentMethod.VIETQR) &&
       order.status !== OrderStatus.CANCELLED &&
       (dto.status === OrderStatus.PAID ||
         dto.paymentStatus === PaymentStatus.PAID);
@@ -1288,6 +1397,7 @@ export class OrdersService {
               status: dto.status,
               paymentStatus: PaymentStatus.PAID,
               paidAt: order.paidAt ?? now,
+              confirmedById: userId,
             },
           });
 
@@ -1361,7 +1471,8 @@ export class OrdersService {
     const breakdown = resolveOrderBreakdown(updatedOrder);
 
     const isCancellingUnpaidBankTransfer =
-      updatedOrder.paymentMethod === PaymentMethod.BANK_TRANSFER &&
+      (updatedOrder.paymentMethod === PaymentMethod.BANK_TRANSFER ||
+        updatedOrder.paymentMethod === PaymentMethod.VIETQR) &&
       order.paymentStatus === PaymentStatus.UNPAID &&
       updatedOrder.status === OrderStatus.CANCELLED;
 

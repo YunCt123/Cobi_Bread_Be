@@ -42,10 +42,10 @@ export class InventoryController {
   })
   @ApiOperation({
     summary:
-      'Lấy cảnh báo lô hàng sắp hết hạn (<= 2 ngày) & sản phẩm sắp hết hàng (<= 10) (n8n API Key hoặc Admin)',
+      'Lấy cảnh báo lô hàng sắp hết hạn (<= 2 ngày), đã hết hạn & sản phẩm sắp hết hàng (<= 10), hỗ trợ ?branchId=all|<uuid> (n8n API Key hoặc Admin)',
   })
-  async getAlerts() {
-    return this.inventoryService.getAlerts();
+  async getAlerts(@Query('branchId') branchId?: string) {
+    return this.inventoryService.getAlerts(branchId);
   }
 
   @Get('availability')

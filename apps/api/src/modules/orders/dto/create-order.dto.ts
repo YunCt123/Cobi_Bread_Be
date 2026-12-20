@@ -45,12 +45,19 @@ export class CreateOrderDto {
   items!: OrderItemInputDto[];
 
   @ApiProperty({
-    enum: [PaymentMethod.COD, PaymentMethod.BANK_TRANSFER],
+    enum: [
+      PaymentMethod.COD,
+      PaymentMethod.BANK_TRANSFER,
+      PaymentMethod.VIETQR,
+    ],
     example: PaymentMethod.COD,
   })
-  @IsIn([PaymentMethod.COD, PaymentMethod.BANK_TRANSFER], {
-    message: 'paymentMethod chỉ chấp nhận COD hoặc BANK_TRANSFER',
-  })
+  @IsIn(
+    [PaymentMethod.COD, PaymentMethod.BANK_TRANSFER, PaymentMethod.VIETQR],
+    {
+      message: 'paymentMethod chỉ chấp nhận COD, BANK_TRANSFER hoặc VIETQR',
+    },
+  )
   paymentMethod!: PaymentMethod;
 
   @ApiProperty({ enum: DeliveryType, example: DeliveryType.EXPRESS_NOW })

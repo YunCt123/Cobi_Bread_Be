@@ -13,6 +13,7 @@ import {
 } from '@prisma/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PaymentsService } from './payments.service.js';
+import { VietQrService } from './vietqr.service.js';
 import { VnpayService } from './vnpay.service.js';
 
 describe('VnpayService & PaymentsService (BE-5)', () => {
@@ -67,6 +68,7 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
     paymentsService = new PaymentsService(
       prismaMock as any,
       vnpayService,
+      new VietQrService(),
       realtimeMock as any,
       n8nMock as any,
     );
@@ -321,6 +323,7 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
     };
     prismaMock.order.findUnique
       .mockResolvedValueOnce(unpaidOrder)
+      .mockResolvedValueOnce(unpaidOrder)
       .mockResolvedValueOnce(paidOrderSnapshot);
     prismaMock.order.updateMany.mockResolvedValueOnce({ count: 1 });
     prismaMock.inventoryBatch.findMany.mockResolvedValueOnce([
@@ -409,7 +412,14 @@ describe('VnpayService & PaymentsService (BE-5)', () => {
     ).toHaveLength(1);
 
     // 7. Concurrent duplicate IPN race (findUnique saw UNPAID, but atomic updateMany returns count: 0) -> RspCode 02, NO extra webhook!
-    prismaMock.order.findUnique.mockResolvedValueOnce(unpaidOrder);
+    prismaMock.order.findUnique
+      .mockResolvedValueOnce(unpaidOrder)
+      .mockResolvedValueOnce(unpaidOrder)
+      .mockResolvedValueOnce({
+        ...unpaidOrder,
+        status: OrderStatus.PAID,
+        paymentStatus: PaymentStatus.PAID,
+      });
     prismaMock.order.updateMany.mockResolvedValueOnce({ count: 0 });
     const raceRes = await paymentsService.handleVnpayIpn(ipnSuccessParams);
     expect(raceRes).toEqual({

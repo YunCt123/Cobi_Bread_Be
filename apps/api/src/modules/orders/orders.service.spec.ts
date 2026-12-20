@@ -7,6 +7,7 @@ import {
 import {
   BatchStatus,
   DeliveryType,
+  OrderSource,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -14,6 +15,7 @@ import {
   StorageType,
 } from '@prisma/client';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { inferOrderSource } from '../products/product-pricing.helper.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { OrdersService } from './orders.service.js';
 
@@ -26,6 +28,7 @@ describe('OrdersService', () => {
     emitInventoryUpdated: ReturnType<typeof vi.fn>;
   };
   let txMock: {
+    user: { findUnique: ReturnType<typeof vi.fn> };
     branch: { findUnique: ReturnType<typeof vi.fn> };
     product: {
       findUnique: ReturnType<typeof vi.fn>;
@@ -58,6 +61,11 @@ describe('OrdersService', () => {
 
   beforeEach(() => {
     txMock = {
+      user: {
+        findUnique: vi
+          .fn()
+          .mockResolvedValue({ id: 'cust-1', role: Role.CUSTOMER, isActive: true }),
+      },
       branch: { findUnique: vi.fn() },
       product: {
         findUnique: vi.fn(),
@@ -1204,5 +1212,108 @@ describe('OrdersService', () => {
       where: { id: 'batch-1' },
       data: { quantity: { increment: 2 } },
     });
+  });
+
+  it('Mục 6: B2B checkout applies BE wholesalePrice snapshot (ignores client price tampering), tags source=B2B, and inferOrderSource backfills legacy orders accurately', async () => {
+    // 1. ValidationPipe strips tampered unitPrice/wholesalePrice/source injected from client
+    const pipe = new ValidationPipe({ whitelist: true, transform: true });
+    const sanitized = (await pipe.transform(
+      {
+        branchId: 'branch-q7',
+        items: [
+          {
+            productId: 'prod-1',
+            quantity: 10,
+            unitPrice: 1,
+            price: 1,
+            wholesalePrice: 1,
+          },
+        ],
+        paymentMethod: 'COD',
+        deliveryType: 'EXPRESS_NOW',
+        customerEmail: 'b2b@partner.vn',
+        source: 'RETAIL',
+        shippingAddress: {
+          recipientName: 'Partner Cafe',
+          phone: '0909333444',
+          address: 'Q7',
+        },
+      },
+      { type: 'body', metatype: CreateOrderDto },
+    )) as any;
+
+    expect(sanitized.source).toBeUndefined();
+    expect(sanitized.items[0].unitPrice).toBeUndefined();
+    expect(sanitized.items[0].price).toBeUndefined();
+
+    // 2. B2B user places order -> BE looks up role B2B in DB, snapshots wholesalePrice (22,000 instead of retail 30,000), sets source = B2B
+    txMock.user.findUnique.mockResolvedValueOnce({
+      id: 'b2b-user-1',
+      role: Role.B2B,
+      isActive: true,
+    });
+    txMock.branch.findUnique.mockResolvedValueOnce({
+      id: 'branch-q7',
+      name: 'Cobi Bread Tower',
+      region: 'Hồ Chí Minh',
+      address: '69 Hoàng Văn Thái, Q7',
+      isActive: true,
+    });
+    txMock.product.findUnique.mockResolvedValueOnce({
+      id: 'prod-1',
+      name: 'Bánh Mì Kem Tươi',
+      price: 30000,
+      wholesalePrice: 22000,
+      quantity: 50,
+      isActive: true,
+      storageType: StorageType.FRESH,
+    });
+    txMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { id: 'batch-1', quantity: 20, status: BatchStatus.AVAILABLE },
+    ]);
+    txMock.inventoryBatch.update.mockResolvedValue({});
+    txMock.product.update.mockResolvedValue({});
+    txMock.order.create.mockImplementationOnce(async ({ data }) => ({
+      id: 'order-b2b-1',
+      createdAt: new Date('2026-12-19T05:00:00.000Z'),
+      ...data,
+      branch: {
+        id: 'branch-q7',
+        name: 'Cobi Bread Tower',
+        region: 'Hồ Chí Minh',
+        address: '69 Hoàng Văn Thái, Q7',
+      },
+      items: data.items.create,
+    }));
+
+    const b2bOrder = await service.createOrder(sanitized, 'b2b-user-1');
+
+    expect(b2bOrder.source).toBe(OrderSource.B2B);
+    expect(b2bOrder.items[0].unitPrice).toBe(22000);
+    // 10 * 22,000 = 220,000 + 25,000 EXPRESS_NOW shipping = 245,000
+    expect(b2bOrder.totalAmount).toBe(245000);
+    expect(n8nMock.emit).toHaveBeenCalledWith(
+      'order-created',
+      expect.objectContaining({
+        source: OrderSource.B2B,
+        subtotal: 220000,
+        shippingFee: 25000,
+        totalAmount: 245000,
+      }),
+    );
+
+    // 3. Backfill inference for legacy orders without explicit source
+    expect(inferOrderSource({ staffId: 'staff-1', userRole: null })).toBe(
+      OrderSource.POS,
+    );
+    expect(inferOrderSource({ staffId: null, userRole: Role.B2B })).toBe(
+      OrderSource.B2B,
+    );
+    expect(inferOrderSource({ staffId: null, userRole: Role.CUSTOMER })).toBe(
+      OrderSource.RETAIL,
+    );
+    expect(inferOrderSource({ staffId: null, userRole: null })).toBe(
+      OrderSource.RETAIL,
+    );
   });
 });
