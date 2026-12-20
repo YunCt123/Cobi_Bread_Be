@@ -1,14 +1,16 @@
 import {
   Injectable,
+  BadRequestException,
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
-import { BatchStatus, Prisma } from '@prisma/client';
+import { BatchStatus, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import { QueryProductDto } from './dto/query-product.dto.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
+import { resolveWholesaleUnitPrice } from './product-pricing.helper.js';
 
 function slugify(text: string): string {
   return text
@@ -26,13 +28,33 @@ function formatProduct(
   product: any,
   lang: string = 'vi',
   includeQuantity: boolean = false,
+  viewerRole?: Role | null,
 ) {
   const isEn = lang === 'en';
-  const { quantity, ...rest } = product;
+  const { quantity, wholesalePrice, ...rest } = product;
+  const isAdminOrManager =
+    viewerRole === Role.ADMIN ||
+    viewerRole === Role.BRANCH_MANAGER ||
+    includeQuantity;
+  const isB2bViewer = viewerRole === Role.B2B;
+  const computedWholesale = resolveWholesaleUnitPrice({
+    price: product.price,
+    wholesalePrice,
+  });
 
   return {
     ...rest,
     ...(includeQuantity && { quantity }),
+    ...(isAdminOrManager && {
+      wholesalePrice: wholesalePrice ?? null,
+      effectiveWholesalePrice: computedWholesale,
+    }),
+    ...(isB2bViewer && {
+      retailPrice: product.price,
+      wholesalePrice: computedWholesale,
+      effectivePrice: computedWholesale,
+      isWholesaleApplied: true,
+    }),
     displayName: isEn && product.nameEn ? product.nameEn : product.name,
     displayDescription:
       isEn && product.descriptionEn
@@ -63,7 +85,11 @@ export class ProductsService {
 
   async findAll(
     query: QueryProductDto,
-    options?: { includeQuantity?: boolean; includeInactive?: boolean },
+    options?: {
+      includeQuantity?: boolean;
+      includeInactive?: boolean;
+      viewerRole?: Role | null;
+    },
   ) {
     const {
       categorySlug,
@@ -132,7 +158,9 @@ export class ProductsService {
     ]);
 
     return {
-      data: items.map((item) => formatProduct(item, lang, includeQuantity)),
+      data: items.map((item) =>
+        formatProduct(item, lang, includeQuantity, options?.viewerRole),
+      ),
       meta: {
         total,
         page,
@@ -146,6 +174,7 @@ export class ProductsService {
     slug: string,
     lang: string = 'vi',
     includeQuantity: boolean = false,
+    viewerRole?: Role | null,
   ) {
     const product = await this.prisma.product.findUnique({
       where: { slug: slug.trim().toLowerCase() },
@@ -166,7 +195,7 @@ export class ProductsService {
       throw new NotFoundException(`Không tìm thấy sản phẩm với slug: ${slug}`);
     }
 
-    return formatProduct(product, lang, includeQuantity);
+    return formatProduct(product, lang, includeQuantity, viewerRole);
   }
 
   async create(dto: CreateProductDto) {
@@ -200,6 +229,16 @@ export class ProductsService {
       throw new ConflictException(`Slug '${slug}' đã tồn tại trong hệ thống`);
     }
 
+    if (
+      dto.wholesalePrice !== undefined &&
+      dto.wholesalePrice !== null &&
+      dto.wholesalePrice > dto.price
+    ) {
+      throw new BadRequestException(
+        'Giá sỉ (wholesalePrice) không được lớn hơn giá bán lẻ (price)',
+      );
+    }
+
     const created = await this.prisma.product.create({
       data: {
         sku,
@@ -208,6 +247,7 @@ export class ProductsService {
         slug,
         categoryId: dto.categoryId,
         price: dto.price,
+        wholesalePrice: dto.wholesalePrice ?? null,
         quantity: dto.quantity ?? 0,
         netWeightG: dto.netWeightG,
         storageType: dto.storageType,
@@ -277,6 +317,21 @@ export class ProductsService {
       }
     }
 
+    const nextRetailPrice = dto.price ?? existing.price;
+    const nextWholesalePrice =
+      dto.wholesalePrice !== undefined
+        ? dto.wholesalePrice
+        : existing.wholesalePrice;
+    if (
+      nextWholesalePrice !== null &&
+      nextWholesalePrice !== undefined &&
+      nextWholesalePrice > nextRetailPrice
+    ) {
+      throw new BadRequestException(
+        'Giá sỉ (wholesalePrice) không được lớn hơn giá bán lẻ (price)',
+      );
+    }
+
     const updated = await this.prisma.product.update({
       where: { id },
       data: {
@@ -288,6 +343,9 @@ export class ProductsService {
         ...(slug && { slug }),
         ...(dto.categoryId && { categoryId: dto.categoryId }),
         ...(dto.price !== undefined && { price: dto.price }),
+        ...(dto.wholesalePrice !== undefined && {
+          wholesalePrice: dto.wholesalePrice,
+        }),
         ...(dto.quantity !== undefined && { quantity: dto.quantity }),
         ...(dto.netWeightG !== undefined && { netWeightG: dto.netWeightG }),
         ...(dto.storageType && { storageType: dto.storageType }),

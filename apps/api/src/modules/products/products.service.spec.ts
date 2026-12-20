@@ -1,5 +1,9 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
-import { BatchStatus, StorageType } from '@prisma/client';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
+import { BatchStatus, Role, StorageType } from '@prisma/client';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -37,6 +41,7 @@ describe('ProductsService', () => {
     slug: 'banh-mi-kem-tuoi-pho-mai-75g',
     categoryId: 'cat-1',
     price: 29000,
+    wholesalePrice: 22000,
     quantity: 45,
     netWeightG: 75,
     storageType: StorageType.FRESH,
@@ -332,5 +337,76 @@ describe('ProductsService', () => {
     expect(res.branches[0].allInStock).toBe(true);
     expect(res.byProduct['prod-1'][0].availableQty).toBe(5);
     expect(res.byProduct['prod-2'][0].availableQty).toBe(3);
+  });
+
+  it('Mục 6: wholesalePrice must NOT leak to public/CUSTOMER/STAFF, must be returned to B2B & ADMIN, and reject wholesalePrice > price', async () => {
+    prismaMock.product.count.mockResolvedValue(1);
+    prismaMock.product.findMany.mockResolvedValue([sampleProduct]);
+    prismaMock.product.findUnique.mockResolvedValue(sampleProduct);
+
+    // 1. Public / CUSTOMER / STAFF -> NO wholesalePrice leakage
+    for (const viewerRole of [null, Role.CUSTOMER, Role.STAFF] as const) {
+      const list = await service.findAll(
+        { lang: 'vi', page: 1, limit: 10 },
+        { includeQuantity: false, viewerRole },
+      );
+      expect(list.data[0]).not.toHaveProperty('wholesalePrice');
+      expect(list.data[0]).not.toHaveProperty('effectivePrice');
+      expect(list.data[0]).not.toHaveProperty('retailPrice');
+      expect(list.data[0]).not.toHaveProperty('isWholesaleApplied');
+      expect(list.data[0].price).toBe(29000);
+
+      const detail = await service.findBySlug(
+        sampleProduct.slug,
+        'vi',
+        false,
+        viewerRole,
+      );
+      expect(detail).not.toHaveProperty('wholesalePrice');
+      expect(detail).not.toHaveProperty('effectivePrice');
+    }
+
+    // 2. B2B viewer -> receives wholesalePrice + retailPrice, still hides internal warehouse quantity
+    const b2bList = await service.findAll(
+      { lang: 'vi', page: 1, limit: 10 },
+      { includeQuantity: false, viewerRole: Role.B2B },
+    );
+    expect(b2bList.data[0]).not.toHaveProperty('quantity');
+    expect(b2bList.data[0].retailPrice).toBe(29000);
+    expect(b2bList.data[0].wholesalePrice).toBe(22000);
+    expect(b2bList.data[0].effectivePrice).toBe(22000);
+    expect(b2bList.data[0].isWholesaleApplied).toBe(true);
+
+    // Fallback 15% discount when product.wholesalePrice is null
+    prismaMock.product.findUnique.mockResolvedValueOnce({
+      ...sampleProduct,
+      price: 20000,
+      wholesalePrice: null,
+    });
+    const b2bFallback = await service.findBySlug(
+      sampleProduct.slug,
+      'vi',
+      false,
+      Role.B2B,
+    );
+    expect(b2bFallback.wholesalePrice).toBe(17000);
+    expect(b2bFallback.effectivePrice).toBe(17000);
+
+    // 3. wholesalePrice > price -> 400 BadRequestException
+    prismaMock.category.findUnique.mockResolvedValueOnce({ id: 'cat-1' });
+    prismaMock.product.findUnique.mockResolvedValue(null);
+    await expect(
+      service.create({
+        sku: 'CB-BAD-WS',
+        name: 'Giá sỉ cao hơn giá lẻ',
+        categoryId: 'cat-1',
+        price: 20000,
+        wholesalePrice: 25000,
+        netWeightG: 75,
+        storageType: StorageType.FRESH,
+        shelfLifeChilledDays: 3,
+        ingredients: 'Bột mì',
+      }),
+    ).rejects.toThrow(BadRequestException);
   });
 });

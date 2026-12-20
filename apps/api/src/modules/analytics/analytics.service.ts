@@ -1,6 +1,12 @@
-import { Injectable, ForbiddenException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import {
   BatchStatus,
+  DeliveryType,
+  OrderSource,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -9,8 +15,10 @@ import {
   StorageType,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { inferOrderSource } from '../products/product-pricing.helper.js';
 import {
   AdminOverviewQueryDto,
+  type AnalyticsSourceFilter,
   BranchOverviewQueryDto,
   TrackVisitDto,
 } from './dto/analytics.dto.js';
@@ -27,6 +35,104 @@ const VN_OFFSET_MS = 7 * 60 * 60 * 1000;
 export const TOP_PRODUCTS_CRITERIA =
   'DELIVERED_OR_PAID_EXCLUDING_CANCELLED_BY_QUANTITY_DESC';
 
+/**
+ * Quy tắc tính doanh thu (Mục 6):
+ * - Loại bỏ hoàn toàn đơn CANCELLED.
+ * - Tính các đơn đã thanh toán (paymentStatus = PAID hoặc status = PAID / DELIVERED),
+ *   cùng các đơn COD / PICKUP hợp lệ theo quy tắc vận hành hiện tại.
+ * - Loại các đơn BANK_TRANSFER chưa thanh toán (UNPAID, chưa giao/nhận tại quầy) khỏi doanh thu.
+ */
+export const REVENUE_COUNTED_CRITERIA =
+  'PAID_OR_DELIVERED_OR_ACTIVE_COD_PICKUP_EXCLUDING_CANCELLED_AND_UNPAID_BANK_TRANSFER';
+
+export function isRevenueCountedOrder(order: {
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  paymentMethod?: PaymentMethod | null;
+  deliveryType?: DeliveryType | null;
+}): boolean {
+  if (order.status === OrderStatus.CANCELLED) {
+    return false;
+  }
+  if (
+    order.paymentStatus === PaymentStatus.PAID ||
+    order.status === OrderStatus.PAID ||
+    order.status === OrderStatus.DELIVERED
+  ) {
+    return true;
+  }
+  if (
+    order.paymentMethod === PaymentMethod.COD ||
+    order.deliveryType === DeliveryType.PICKUP
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function mapFilterToOrderSource(
+  filter?: AnalyticsSourceFilter,
+): OrderSource | null {
+  if (filter === 'retail') return OrderSource.RETAIL;
+  if (filter === 'pos') return OrderSource.POS;
+  if (filter === 'b2b') return OrderSource.B2B;
+  return null;
+}
+
+function buildSourceBreakdown<
+  T extends {
+    status: OrderStatus;
+    paymentStatus: PaymentStatus;
+    paymentMethod?: PaymentMethod | null;
+    deliveryType?: DeliveryType | null;
+    totalAmount: number;
+    resolvedSource: OrderSource;
+  },
+>(orders: T[]) {
+  const makeBucket = () => ({
+    revenue: 0,
+    paidRevenue: 0,
+    orders: 0,
+    completedOrders: 0,
+  });
+  const breakdown = {
+    all: makeBucket(),
+    retail: makeBucket(),
+    pos: makeBucket(),
+    b2b: makeBucket(),
+  };
+
+  for (const order of orders) {
+    const key =
+      order.resolvedSource === OrderSource.POS
+        ? 'pos'
+        : order.resolvedSource === OrderSource.B2B
+          ? 'b2b'
+          : 'retail';
+    const target = breakdown[key];
+
+    breakdown.all.orders += 1;
+    target.orders += 1;
+
+    if (order.status === OrderStatus.DELIVERED) {
+      breakdown.all.completedOrders += 1;
+      target.completedOrders += 1;
+    }
+
+    if (isRevenueCountedOrder(order)) {
+      breakdown.all.revenue += order.totalAmount;
+      target.revenue += order.totalAmount;
+    }
+
+    if (isEligibleForTopProducts(order)) {
+      breakdown.all.paidRevenue += order.totalAmount;
+      target.paidRevenue += order.totalAmount;
+    }
+  }
+
+  return breakdown;
+}
+
 function isEligibleForTopProducts(order: {
   status: OrderStatus;
   paymentStatus: PaymentStatus;
@@ -39,6 +145,67 @@ function isEligibleForTopProducts(order: {
     order.status === OrderStatus.PAID ||
     order.paymentStatus === PaymentStatus.PAID
   );
+}
+
+function normalizeOptionalBranchId(raw?: string | null): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'all') return null;
+  return trimmed;
+}
+
+function computeGrowthPct(current: number, previous: number): number | null {
+  if (previous <= 0) {
+    return current > 0 ? 100 : 0;
+  }
+  return Number((((current - previous) / previous) * 100).toFixed(2));
+}
+
+function buildRecentOrdersSummary(
+  orders: Array<{
+    id: string;
+    orderCode: string;
+    resolvedSource: OrderSource;
+    status: OrderStatus;
+    paymentMethod: PaymentMethod;
+    paymentStatus: PaymentStatus;
+    deliveryType?: DeliveryType | null;
+    totalAmount: number;
+    branchId: string | null;
+    shippingAddress?: unknown;
+    user?: { fullName?: string | null } | null;
+    createdAt: Date;
+  }>,
+  branchNameById: Map<string, string>,
+  limit = 8,
+) {
+  return [...orders]
+    .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+    .slice(0, limit)
+    .map((o) => {
+      const shipping = (o.shippingAddress ?? {}) as Record<string, unknown>;
+      const customerName = String(
+        shipping.recipientName ??
+          shipping.fullName ??
+          shipping.name ??
+          o.user?.fullName ??
+          'Khách lẻ',
+      );
+      return {
+        id: o.id,
+        orderCode: o.orderCode,
+        source: o.resolvedSource,
+        status: o.status,
+        paymentMethod: o.paymentMethod,
+        paymentStatus: o.paymentStatus,
+        deliveryType: o.deliveryType ?? null,
+        totalAmount: o.totalAmount,
+        branchId: o.branchId,
+        branchName: o.branchId ? (branchNameById.get(o.branchId) ?? null) : null,
+        customerName,
+        createdAt: o.createdAt,
+      };
+    });
 }
 
 function parseRangeDays(range?: string): number {
@@ -124,7 +291,7 @@ function buildPaymentMethodBreakdown(
     map.set(pm, { count: 0, revenue: 0 });
   }
   for (const order of orders) {
-    if (order.status === OrderStatus.CANCELLED) continue;
+    if (!isRevenueCountedOrder(order as any)) continue;
     const entry = map.get(order.paymentMethod);
     if (entry) {
       entry.count += 1;
@@ -221,25 +388,46 @@ export class AnalyticsService {
   }
 
   async getAdminOverview(query: AdminOverviewQueryDto) {
+    const sourceFilter: AnalyticsSourceFilter = query.source ?? 'all';
+    const requiredOrderSource = mapFilterToOrderSource(sourceFilter);
+    const targetBranchId = normalizeOptionalBranchId(query.branchId);
     const days = parseRangeDays(query.range);
+    const dayMs = 24 * 60 * 60 * 1000;
     const now = new Date();
-    const twoDaysLater = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+    const twoDaysLater = new Date(now.getTime() + 2 * dayMs);
     const { startDate, dateKeys } = buildDateBuckets(days, now);
+    const prevStartDate = new Date(startDate.getTime() - days * dayMs);
+
+    const branchBatchWhere: Prisma.InventoryBatchWhereInput = {
+      ...(targetBranchId && { branchId: targetBranchId }),
+    };
+    const branchOrderCountWhere: Prisma.OrderWhereInput = {
+      ...(targetBranchId && { branchId: targetBranchId }),
+      ...(requiredOrderSource && { source: requiredOrderSource }),
+    };
 
     const [
-      ordersInRange,
+      fetchedOrdersTwoPeriods,
       visitsInRange,
       branches,
       categories,
       expiringSoonBatchesCount,
       expiredBatchesCount,
       pendingOrdersCount,
+      alertBatchesRaw,
     ] = await Promise.all([
       this.prisma.order.findMany({
         where: {
-          createdAt: { gte: startDate },
+          ...(targetBranchId && { branchId: targetBranchId }),
+          createdAt: { gte: prevStartDate },
         },
         include: {
+          user: {
+            select: {
+              fullName: true,
+              role: true,
+            },
+          },
           items: {
             include: {
               product: {
@@ -279,6 +467,7 @@ export class AnalyticsService {
       }),
       this.prisma.inventoryBatch.count({
         where: {
+          ...branchBatchWhere,
           status: BatchStatus.AVAILABLE,
           quantity: { gt: 0 },
           expiresAt: {
@@ -289,6 +478,7 @@ export class AnalyticsService {
       }),
       this.prisma.inventoryBatch.count({
         where: {
+          ...branchBatchWhere,
           quantity: { gt: 0 },
           OR: [
             { status: BatchStatus.EXPIRED },
@@ -298,14 +488,94 @@ export class AnalyticsService {
       }),
       this.prisma.order.count({
         where: {
+          ...branchOrderCountWhere,
           status: OrderStatus.PENDING,
         },
       }),
+      Promise.resolve(
+        this.prisma.inventoryBatch.findMany?.({
+          where: {
+            ...branchBatchWhere,
+            quantity: { gt: 0 },
+            OR: [
+              {
+                status: BatchStatus.AVAILABLE,
+                expiresAt: { lte: twoDaysLater },
+              },
+              { status: BatchStatus.EXPIRED },
+            ],
+          },
+          include: {
+            product: {
+              select: {
+                id: true,
+                sku: true,
+                name: true,
+                nameEn: true,
+                storageType: true,
+              },
+            },
+            branch: {
+              select: {
+                id: true,
+                name: true,
+                nameEn: true,
+              },
+            },
+          },
+          orderBy: { expiresAt: 'asc' },
+          take: 20,
+        }),
+      ).then((rows) => rows ?? []),
     ]);
 
-    const validOrders = ordersInRange.filter(
-      (o) => o.status !== OrderStatus.CANCELLED,
+    let selectedBranch: {
+      id: string;
+      name: string;
+      nameEn: string | null;
+      region: string;
+    } | null = null;
+    if (targetBranchId) {
+      const found = branches.find((b) => b.id === targetBranchId);
+      if (!found) {
+        throw new NotFoundException(
+          `Không tìm thấy chi nhánh với ID: ${targetBranchId}`,
+        );
+      }
+      selectedBranch = {
+        id: found.id,
+        name: found.name,
+        nameEn: found.nameEn,
+        region: found.region,
+      };
+    }
+
+    const branchNameById = new Map(branches.map((b) => [b.id, b.name]));
+
+    const rawOrdersInRange = fetchedOrdersTwoPeriods.filter(
+      (o) => o.createdAt >= startDate,
     );
+    const rawOrdersPrevPeriod = fetchedOrdersTwoPeriods.filter(
+      (o) => o.createdAt >= prevStartDate && o.createdAt < startDate,
+    );
+
+    const allOrdersWithSource = rawOrdersInRange.map((o) => ({
+      ...o,
+      resolvedSource: inferOrderSource({
+        source: (o as any).source,
+        staffId: (o as any).staffId,
+        userRole: (o as any).user?.role,
+      }),
+    }));
+
+    const sourceBreakdown = buildSourceBreakdown(allOrdersWithSource);
+    const ordersInRange = requiredOrderSource
+      ? allOrdersWithSource.filter(
+          (o) => o.resolvedSource === requiredOrderSource,
+        )
+      : allOrdersWithSource;
+
+    const validOrders = ordersInRange.filter((o) => isRevenueCountedOrder(o));
     const completedOrdersCount = ordersInRange.filter(
       (o) => o.status === OrderStatus.DELIVERED,
     ).length;
@@ -331,7 +601,52 @@ export class AnalyticsService {
         ? Number(((totalOrders / totalVisits) * 100).toFixed(2))
         : 0;
 
-    // Daily buckets theo giờ VN (Asia/Ho_Chi_Minh)
+    const prevOrdersWithSource = rawOrdersPrevPeriod
+      .map((o) => ({
+        ...o,
+        resolvedSource: inferOrderSource({
+          source: (o as any).source,
+          staffId: (o as any).staffId,
+          userRole: (o as any).user?.role,
+        }),
+      }))
+      .filter((o) =>
+        requiredOrderSource ? o.resolvedSource === requiredOrderSource : true,
+      );
+    const prevValidOrders = prevOrdersWithSource.filter((o) =>
+      isRevenueCountedOrder(o),
+    );
+    const previousRevenue = prevValidOrders.reduce(
+      (sum, o) => sum + o.totalAmount,
+      0,
+    );
+    const previousOrders = prevOrdersWithSource.length;
+    const periodComparison = {
+      currentRevenue: totalRevenue,
+      previousRevenue,
+      revenueGrowthPct: computeGrowthPct(totalRevenue, previousRevenue),
+      currentOrders: totalOrders,
+      previousOrders,
+      ordersGrowthPct: computeGrowthPct(totalOrders, previousOrders),
+    };
+
+    const recentOrders = buildRecentOrdersSummary(
+      ordersInRange as any,
+      branchNameById,
+      8,
+    );
+    const inventoryAlerts = {
+      expiringSoonBatches: alertBatchesRaw.filter(
+        (b: any) =>
+          b.status === BatchStatus.AVAILABLE && new Date(b.expiresAt) > now,
+      ),
+      expiredBatches: alertBatchesRaw.filter(
+        (b: any) =>
+          b.status === BatchStatus.EXPIRED || new Date(b.expiresAt) <= now,
+      ),
+    };
+
+    // Daily buckets theo giờ VN (Asia/Ho_Chi_Minh), kèm số liệu tách nguồn cho biểu đồ chồng lớp
     const dailyMap = new Map<
       string,
       {
@@ -340,6 +655,12 @@ export class AnalyticsService {
         orders: number;
         completedOrders: number;
         visits: number;
+        retailRevenue: number;
+        posRevenue: number;
+        b2bRevenue: number;
+        retailOrders: number;
+        posOrders: number;
+        b2bOrders: number;
       }
     >();
     for (const key of dateKeys) {
@@ -349,7 +670,31 @@ export class AnalyticsService {
         orders: 0,
         completedOrders: 0,
         visits: 0,
+        retailRevenue: 0,
+        posRevenue: 0,
+        b2bRevenue: 0,
+        retailOrders: 0,
+        posOrders: 0,
+        b2bOrders: 0,
       });
+    }
+
+    for (const order of allOrdersWithSource) {
+      const key = toDateKey(order.createdAt);
+      const bucket = dailyMap.get(key);
+      if (!bucket) continue;
+
+      const counted = isRevenueCountedOrder(order);
+      if (order.resolvedSource === OrderSource.POS) {
+        bucket.posOrders += 1;
+        if (counted) bucket.posRevenue += order.totalAmount;
+      } else if (order.resolvedSource === OrderSource.B2B) {
+        bucket.b2bOrders += 1;
+        if (counted) bucket.b2bRevenue += order.totalAmount;
+      } else {
+        bucket.retailOrders += 1;
+        if (counted) bucket.retailRevenue += order.totalAmount;
+      }
     }
 
     for (const order of ordersInRange) {
@@ -357,7 +702,7 @@ export class AnalyticsService {
       const bucket = dailyMap.get(key);
       if (bucket) {
         bucket.orders += 1;
-        if (order.status !== OrderStatus.CANCELLED) {
+        if (isRevenueCountedOrder(order)) {
           bucket.revenue += order.totalAmount;
         }
         if (order.status === OrderStatus.DELIVERED) {
@@ -385,6 +730,12 @@ export class AnalyticsService {
         paidRevenue: b.paidRevenue,
         orders: b.orders,
         completedOrders: b.completedOrders,
+        retailRevenue: b.retailRevenue,
+        posRevenue: b.posRevenue,
+        b2bRevenue: b.b2bRevenue,
+        retailOrders: b.retailOrders,
+        posOrders: b.posOrders,
+        b2bOrders: b.b2bOrders,
       };
     });
 
@@ -411,7 +762,7 @@ export class AnalyticsService {
       const stat = branchStatsMap.get(order.branchId);
       if (stat) {
         stat.orders += 1;
-        if (order.status !== OrderStatus.CANCELLED) {
+        if (isRevenueCountedOrder(order)) {
           stat.revenue += order.totalAmount;
         }
       }
@@ -473,7 +824,16 @@ export class AnalyticsService {
 
     return {
       range: query.range ?? '30d',
+      branchId: targetBranchId ?? null,
+      selectedBranch,
+      branchName: selectedBranch?.name ?? 'Tất cả chi nhánh',
+      branchNameEn: selectedBranch?.nameEn ?? 'All Branches',
+      sourceFilter,
+      visitsScope: 'global' as const,
+      revenueCriteria: REVENUE_COUNTED_CRITERIA,
       topProductsCriteria: TOP_PRODUCTS_CRITERIA,
+      sourceBreakdown,
+      periodComparison,
       kpis: {
         totalRevenue,
         totalOrders,
@@ -494,6 +854,8 @@ export class AnalyticsService {
       orderStatusBreakdown,
       paymentMethodBreakdown,
       topProducts,
+      recentOrders,
+      inventoryAlerts,
     };
   }
 
@@ -504,17 +866,30 @@ export class AnalyticsService {
   ) {
     let targetBranchId: string | undefined;
 
+    const requestedBranchId = normalizeOptionalBranchId(query.branchId);
+
     if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
         throw new ForbiddenException(
           'Quản lý chi nhánh chưa được gán vào chi nhánh nào',
         );
       }
+      if (requestedBranchId && requestedBranchId !== userBranchId) {
+        throw new ForbiddenException(
+          'Quản lý chi nhánh chỉ có quyền xem thống kê thuộc chi nhánh của mình',
+        );
+      }
       targetBranchId = userBranchId;
-    } else if (query.branchId) {
-      targetBranchId = query.branchId;
+    } else if (userRole !== Role.ADMIN) {
+      throw new ForbiddenException(
+        'Bạn không có quyền truy cập thống kê vận hành chi nhánh',
+      );
+    } else if (requestedBranchId) {
+      targetBranchId = requestedBranchId;
     }
 
+    const sourceFilter: AnalyticsSourceFilter = query.source ?? 'all';
+    const requiredOrderSource = mapFilterToOrderSource(sourceFilter);
     const days = parseRangeDays(query.range);
     const now = new Date();
     const twoDaysLater = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
@@ -530,7 +905,7 @@ export class AnalyticsService {
     };
 
     const [
-      ordersInRange,
+      rawOrdersInRange,
       pendingOrdersCount,
       shippingOrdersCount,
       expiringSoonBatchesCount,
@@ -544,6 +919,11 @@ export class AnalyticsService {
           createdAt: { gte: startDate },
         },
         include: {
+          user: {
+            select: {
+              role: true,
+            },
+          },
           items: {
             include: {
               product: {
@@ -613,17 +993,36 @@ export class AnalyticsService {
         : Promise.resolve(null),
     ]);
 
+    if (targetBranchId && !branchInfo) {
+      throw new NotFoundException(
+        `Không tìm thấy chi nhánh với ID: ${targetBranchId}`,
+      );
+    }
+
+    const allOrdersWithSource = rawOrdersInRange.map((o) => ({
+      ...o,
+      resolvedSource: inferOrderSource({
+        source: (o as any).source,
+        staffId: (o as any).staffId,
+        userRole: (o as any).user?.role,
+      }),
+    }));
+    const sourceBreakdown = buildSourceBreakdown(allOrdersWithSource);
+    const ordersInRange = requiredOrderSource
+      ? allOrdersWithSource.filter(
+          (o) => o.resolvedSource === requiredOrderSource,
+        )
+      : allOrdersWithSource;
+
     const todayOrdersList = ordersInRange.filter(
       (o) => toDateKey(o.createdAt) === todayKey,
     );
     const todayOrders = todayOrdersList.length;
     const todayRevenue = todayOrdersList
-      .filter((o) => o.status !== OrderStatus.CANCELLED)
+      .filter((o) => isRevenueCountedOrder(o))
       .reduce((sum, o) => sum + o.totalAmount, 0);
 
-    const validOrders = ordersInRange.filter(
-      (o) => o.status !== OrderStatus.CANCELLED,
-    );
+    const validOrders = ordersInRange.filter((o) => isRevenueCountedOrder(o));
     const totalRevenue = validOrders.reduce((sum, o) => sum + o.totalAmount, 0);
     const totalOrders = ordersInRange.length;
     const completedOrdersCount = ordersInRange.filter(
@@ -636,7 +1035,7 @@ export class AnalyticsService {
       isEligibleForTopProducts(o),
     ).length;
 
-    // Daily revenueSeries theo giờ VN
+    // Daily revenueSeries theo giờ VN, kèm dữ liệu tách nguồn cho biểu đồ chồng lớp
     const dailyMap = new Map<
       string,
       {
@@ -644,6 +1043,12 @@ export class AnalyticsService {
         paidRevenue: number;
         orders: number;
         completedOrders: number;
+        retailRevenue: number;
+        posRevenue: number;
+        b2bRevenue: number;
+        retailOrders: number;
+        posOrders: number;
+        b2bOrders: number;
       }
     >();
     for (const key of dateKeys) {
@@ -652,7 +1057,31 @@ export class AnalyticsService {
         paidRevenue: 0,
         orders: 0,
         completedOrders: 0,
+        retailRevenue: 0,
+        posRevenue: 0,
+        b2bRevenue: 0,
+        retailOrders: 0,
+        posOrders: 0,
+        b2bOrders: 0,
       });
+    }
+
+    for (const order of allOrdersWithSource) {
+      const key = toDateKey(order.createdAt);
+      const bucket = dailyMap.get(key);
+      if (!bucket) continue;
+
+      const counted = isRevenueCountedOrder(order);
+      if (order.resolvedSource === OrderSource.POS) {
+        bucket.posOrders += 1;
+        if (counted) bucket.posRevenue += order.totalAmount;
+      } else if (order.resolvedSource === OrderSource.B2B) {
+        bucket.b2bOrders += 1;
+        if (counted) bucket.b2bRevenue += order.totalAmount;
+      } else {
+        bucket.retailOrders += 1;
+        if (counted) bucket.retailRevenue += order.totalAmount;
+      }
     }
 
     for (const order of ordersInRange) {
@@ -660,7 +1089,7 @@ export class AnalyticsService {
       const bucket = dailyMap.get(key);
       if (bucket) {
         bucket.orders += 1;
-        if (order.status !== OrderStatus.CANCELLED) {
+        if (isRevenueCountedOrder(order)) {
           bucket.revenue += order.totalAmount;
         }
         if (order.status === OrderStatus.DELIVERED) {
@@ -680,6 +1109,12 @@ export class AnalyticsService {
         paidRevenue: b.paidRevenue,
         orders: b.orders,
         completedOrders: b.completedOrders,
+        retailRevenue: b.retailRevenue,
+        posRevenue: b.posRevenue,
+        b2bRevenue: b.b2bRevenue,
+        retailOrders: b.retailOrders,
+        posOrders: b.posOrders,
+        b2bOrders: b.b2bOrders,
       };
     });
 
@@ -746,9 +1181,21 @@ export class AnalyticsService {
     const orderStatusBreakdown = buildOrderStatusBreakdown(ordersInRange);
     const paymentMethodBreakdown = buildPaymentMethodBreakdown(ordersInRange);
 
+    const branchNameMap = new Map<string, string>(
+      branchInfo ? [[branchInfo.id, branchInfo.name]] : [],
+    );
+    const recentOrders = buildRecentOrdersSummary(
+      ordersInRange as any,
+      branchNameMap,
+      8,
+    );
+
     return {
       range: query.range ?? '30d',
+      sourceFilter,
+      revenueCriteria: REVENUE_COUNTED_CRITERIA,
       topProductsCriteria: TOP_PRODUCTS_CRITERIA,
+      sourceBreakdown,
       branchId: targetBranchId ?? null,
       branchName: branchInfo?.name ?? 'Tất cả chi nhánh',
       branchNameEn: branchInfo?.nameEn ?? 'All Branches',
@@ -770,6 +1217,7 @@ export class AnalyticsService {
       orderStatusBreakdown,
       paymentMethodBreakdown,
       topProducts,
+      recentOrders,
     };
   }
 }

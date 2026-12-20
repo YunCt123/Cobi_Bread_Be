@@ -1,5 +1,8 @@
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import {
   BatchStatus,
+  DeliveryType,
+  OrderSource,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -231,5 +234,219 @@ describe('AnalyticsService (BE-4 & BE-6)', () => {
         where: expect.objectContaining({ status: BatchStatus.AVAILABLE }),
       }),
     );
+  });
+
+  it('Mục 6: source filter (all | retail | pos | b2b) partitions revenue accurately (all = retail + pos + b2b) and excludes unpaid BANK_TRANSFER', async () => {
+    const now = new Date();
+    const dataset = [
+      // RETAIL COD -> 100,000 (counted)
+      {
+        id: 'o-retail',
+        branchId: 'b-1',
+        source: OrderSource.RETAIL,
+        status: OrderStatus.PENDING,
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.UNPAID,
+        deliveryType: DeliveryType.EXPRESS_NOW,
+        totalAmount: 100000,
+        createdAt: now,
+        items: [],
+      },
+      // POS CASH (legacy infer via staffId when source omitted) -> 150,000 (counted)
+      {
+        id: 'o-pos',
+        branchId: 'b-1',
+        staffId: 'staff-1',
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.CASH,
+        paymentStatus: PaymentStatus.PAID,
+        deliveryType: DeliveryType.PICKUP,
+        totalAmount: 150000,
+        createdAt: now,
+        items: [],
+      },
+      // B2B PAID BANK_TRANSFER -> 400,000 (counted)
+      {
+        id: 'o-b2b-paid',
+        branchId: 'b-1',
+        source: OrderSource.B2B,
+        status: OrderStatus.PAID,
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentStatus: PaymentStatus.PAID,
+        deliveryType: DeliveryType.SCHEDULED,
+        totalAmount: 400000,
+        createdAt: now,
+        items: [],
+      },
+      // B2B UNPAID BANK_TRANSFER (abandoned VNPAY) -> 999,000 (EXCLUDED from revenue!)
+      {
+        id: 'o-b2b-unpaid-bank',
+        branchId: 'b-1',
+        source: OrderSource.B2B,
+        status: OrderStatus.PENDING,
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentStatus: PaymentStatus.UNPAID,
+        deliveryType: DeliveryType.EXPRESS_NOW,
+        totalAmount: 999000,
+        createdAt: now,
+        items: [],
+      },
+    ];
+
+    prismaMock.order.findMany.mockResolvedValue(dataset);
+    prismaMock.trafficLog.findMany.mockResolvedValue([]);
+    prismaMock.branch.findMany.mockResolvedValue([
+      { id: 'b-1', name: 'Cobi Tower', nameEn: 'Cobi Tower', region: 'Hồ Chí Minh' },
+    ]);
+    prismaMock.category.findMany.mockResolvedValue([]);
+    prismaMock.inventoryBatch.count.mockResolvedValue(0);
+    prismaMock.order.count.mockResolvedValue(2);
+
+    const allRes = await service.getAdminOverview({ range: '7d', source: 'all' });
+    const retailRes = await service.getAdminOverview({ range: '7d', source: 'retail' });
+    const posRes = await service.getAdminOverview({ range: '7d', source: 'pos' });
+    const b2bRes = await service.getAdminOverview({ range: '7d', source: 'b2b' });
+
+    expect(retailRes.kpis.totalRevenue).toBe(100000);
+    expect(posRes.kpis.totalRevenue).toBe(150000);
+    expect(b2bRes.kpis.totalRevenue).toBe(400000);
+    expect(allRes.kpis.totalRevenue).toBe(650000);
+    expect(allRes.kpis.totalRevenue).toBe(
+      retailRes.kpis.totalRevenue +
+        posRes.kpis.totalRevenue +
+        b2bRes.kpis.totalRevenue,
+    );
+    expect(allRes.sourceBreakdown).toEqual(
+      expect.objectContaining({
+        all: expect.objectContaining({ revenue: 650000, orders: 4 }),
+        retail: expect.objectContaining({ revenue: 100000, orders: 1 }),
+        pos: expect.objectContaining({ revenue: 150000, orders: 1 }),
+        b2b: expect.objectContaining({ revenue: 400000, orders: 2 }),
+      }),
+    );
+
+    const lastDay = allRes.revenueSeries[allRes.revenueSeries.length - 1];
+    expect(lastDay.retailRevenue).toBe(100000);
+    expect(lastDay.posRevenue).toBe(150000);
+    expect(lastDay.b2bRevenue).toBe(400000);
+    expect(lastDay.revenue).toBe(650000);
+  });
+
+  it('Mục 7: per-branch admin dashboard equals sum of branches, supports combined branchId+source, throws 404 on invalid branchId, and enforces RBAC', async () => {
+    const now = new Date();
+    const branches = [
+      { id: 'b-q7', name: 'Cobi Tower Q7', nameEn: 'Cobi Tower Q7', region: 'Hồ Chí Minh' },
+      { id: 'b-hn', name: 'Go! Thăng Long', nameEn: 'Go! Thang Long', region: 'Hà Nội' },
+    ];
+    const allOrders = [
+      {
+        id: 'o-q7-retail',
+        orderCode: 'CB-20261219-0001',
+        branchId: 'b-q7',
+        source: OrderSource.RETAIL,
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.COD,
+        paymentStatus: PaymentStatus.PAID,
+        deliveryType: DeliveryType.EXPRESS_NOW,
+        totalAmount: 120000,
+        createdAt: now,
+        items: [],
+      },
+      {
+        id: 'o-q7-pos',
+        orderCode: 'POS-20261219-0002',
+        branchId: 'b-q7',
+        source: OrderSource.POS,
+        staffId: 'staff-q7',
+        status: OrderStatus.DELIVERED,
+        paymentMethod: PaymentMethod.CASH,
+        paymentStatus: PaymentStatus.PAID,
+        deliveryType: DeliveryType.PICKUP,
+        totalAmount: 80000,
+        createdAt: now,
+        items: [],
+      },
+      {
+        id: 'o-hn-b2b',
+        orderCode: 'CB-20261219-0003',
+        branchId: 'b-hn',
+        source: OrderSource.B2B,
+        status: OrderStatus.PAID,
+        paymentMethod: PaymentMethod.BANK_TRANSFER,
+        paymentStatus: PaymentStatus.PAID,
+        deliveryType: DeliveryType.SCHEDULED,
+        totalAmount: 350000,
+        createdAt: now,
+        items: [],
+      },
+    ];
+
+    prismaMock.order.findMany.mockImplementation(async (args: any) => {
+      const bid = args?.where?.branchId;
+      return bid ? allOrders.filter((o) => o.branchId === bid) : allOrders;
+    });
+    prismaMock.trafficLog.findMany.mockResolvedValue([]);
+    prismaMock.branch.findMany.mockResolvedValue(branches);
+    prismaMock.category.findMany.mockResolvedValue([]);
+    prismaMock.inventoryBatch.count.mockResolvedValue(0);
+    prismaMock.inventoryBatch.findMany.mockResolvedValue([]);
+    prismaMock.order.count.mockResolvedValue(0);
+
+    // 1. Tổng hợp ('all' và không truyền) = tổng từng chi nhánh
+    const totalOmitted = await service.getAdminOverview({ range: '30d' });
+    const totalAll = await service.getAdminOverview({
+      range: '30d',
+      branchId: 'all',
+    });
+    const q7Res = await service.getAdminOverview({
+      range: '30d',
+      branchId: 'b-q7',
+    });
+    const hnRes = await service.getAdminOverview({
+      range: '30d',
+      branchId: 'b-hn',
+    });
+
+    expect(totalOmitted.kpis.totalRevenue).toBe(550000);
+    expect(totalAll.kpis.totalRevenue).toBe(550000);
+    expect(q7Res.kpis.totalRevenue).toBe(200000);
+    expect(hnRes.kpis.totalRevenue).toBe(350000);
+    expect(totalAll.kpis.totalRevenue).toBe(
+      q7Res.kpis.totalRevenue + hnRes.kpis.totalRevenue,
+    );
+    expect(q7Res.selectedBranch?.name).toBe('Cobi Tower Q7');
+    expect(q7Res.recentOrders).toHaveLength(2);
+
+    // 2. Kết hợp đồng thời branchId + source (Cobi Tower Q7 + chỉ POS = 80,000)
+    const q7PosOnly = await service.getAdminOverview({
+      range: '30d',
+      branchId: 'b-q7',
+      source: 'pos',
+    });
+    expect(q7PosOnly.kpis.totalRevenue).toBe(80000);
+    expect(q7PosOnly.kpis.totalOrders).toBe(1);
+    expect(q7PosOnly.recentOrders[0].orderCode).toBe('POS-20261219-0002');
+
+    // 3. branchId không tồn tại -> 404 NotFoundException (không trả 0 im lặng)
+    await expect(
+      service.getAdminOverview({ range: '30d', branchId: 'non-existent-branch' }),
+    ).rejects.toThrow(NotFoundException);
+
+    // 4. Phân quyền: BRANCH_MANAGER hỏi chi nhánh khác -> 403; STAFF gọi getBranchOverview -> 403
+    await expect(
+      service.getBranchOverview(
+        { range: '30d', branchId: 'b-hn' },
+        Role.BRANCH_MANAGER,
+        'b-q7',
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    await expect(
+      service.getBranchOverview(
+        { range: '30d', branchId: 'b-q7' },
+        Role.STAFF,
+        'b-q7',
+      ),
+    ).rejects.toThrow(ForbiddenException);
   });
 });

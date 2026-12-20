@@ -34,6 +34,7 @@ enum OrderStatus {
 enum PaymentMethod {
   COD
   BANK_TRANSFER
+  VIETQR
   CASH
 }
 
@@ -54,6 +55,12 @@ enum DeliveryType {
   EXPRESS_NOW
   SCHEDULED
   PICKUP
+}
+
+enum OrderSource {
+  RETAIL
+  POS
+  B2B
 }
 
 enum BusinessType {
@@ -98,7 +105,8 @@ model Branch {
   inventoryBatches InventoryBatch[]
   orders           Order[]
   stockReports     StockReport[]
-  createdAt        DateTime         @default(now()) @map("created_at")
+  paymentConfig    BranchPaymentConfig?
+  createdAt        DateTime             @default(now()) @map("created_at")
 
   @@index([region])
   @@map("branches")
@@ -124,6 +132,8 @@ model User {
   disposedBatches  InventoryBatch[] @relation("DisposedInventoryBatches")
   stockReports     StockReport[]    @relation("StaffStockReports")
   readStockReports StockReport[]    @relation("ReadStockReports")
+  updatedBranchPaymentConfigs BranchPaymentConfig[] @relation("UpdatedBranchPaymentConfigs")
+  confirmedOrders             Order[]               @relation("ConfirmedOrders")
   createdAt        DateTime         @default(now()) @map("created_at")
 
   @@map("users")
@@ -151,6 +161,7 @@ model Product {
   categoryId           String           @map("category_id")
   category             Category         @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   price                Int
+  wholesalePrice       Int?             @map("wholesale_price")
   quantity             Int              @default(0)
   netWeightG           Int              @map("net_weight_g")
   storageType          StorageType      @map("storage_type")
@@ -213,11 +224,15 @@ model Order {
   staff           User?         @relation("StaffPosOrders", fields: [staffId], references: [id], onDelete: SetNull)
   branchId        String?       @map("branch_id")
   branch          Branch?       @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  source          OrderSource   @default(RETAIL)
   status          OrderStatus   @default(PENDING)
   paymentMethod    PaymentMethod @map("payment_method")
   paymentStatus    PaymentStatus @default(UNPAID) @map("payment_status")
   paidAt           DateTime?     @map("paid_at")
+  paymentExpiresAt DateTime?     @map("payment_expires_at")
   paymentReference String?       @unique @map("payment_reference")
+  confirmedById    String?       @map("confirmed_by_id")
+  confirmedBy      User?         @relation("ConfirmedOrders", fields: [confirmedById], references: [id], onDelete: SetNull)
   deliveryType     DeliveryType  @map("delivery_type")
   customerEmail   String?       @map("customer_email")
   discountAmount  Int           @default(0) @map("discount_amount")
@@ -230,7 +245,11 @@ model Order {
   updatedAt       DateTime      @updatedAt @map("updated_at")
 
   @@index([branchId, status])
+  @@index([branchId, createdAt, paymentStatus])
   @@index([branchId, staffId, createdAt])
+  @@index([source, createdAt])
+  @@index([branchId, source, createdAt])
+  @@index([paymentStatus, status, paymentExpiresAt])
   @@index([userId])
   @@index([createdAt])
   @@map("orders")
@@ -322,4 +341,24 @@ model StockReport {
   @@index([branchId, status, createdAt])
   @@index([staffId, createdAt])
   @@map("stock_reports")
+}
+
+model BranchPaymentConfig {
+  id            String   @id @default(uuid())
+  branchId      String   @unique @map("branch_id")
+  branch        Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  bankCode      String   @map("bank_code")
+  bankBin       String   @map("bank_bin")
+  bankName      String   @map("bank_name")
+  accountNumber String   @map("account_number")
+  accountName   String   @map("account_name")
+  isEnabled     Boolean  @default(true) @map("is_enabled")
+  paymentNote   String?  @map("payment_note") @db.Text
+  updatedById   String?  @map("updated_by_id")
+  updatedBy     User?    @relation("UpdatedBranchPaymentConfigs", fields: [updatedById], references: [id], onDelete: SetNull)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  @@index([isEnabled])
+  @@map("branch_payment_configs")
 }

@@ -16,6 +16,7 @@ import { B2bRfqModule } from './modules/b2b-rfq/b2b-rfq.module.js';
 import { RealtimeModule } from './modules/realtime/realtime.module.js';
 import { PaymentsModule } from './modules/payments/payments.module.js';
 import { StaffModule } from './modules/staff/staff.module.js';
+import { AiModule } from './modules/ai/ai.module.js';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { StaffModule } from './modules/staff/staff.module.js';
     UploadsModule,
     B2bRfqModule,
     StaffModule,
+    AiModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -1,5 +1,6 @@
 import {
   DeliveryType,
+  OrderSource,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
@@ -89,6 +90,7 @@ export function buildOrderCreatedWebhookPayload(params: {
       address?: string | null;
     } | null;
     status: OrderStatus;
+    source?: OrderSource | null;
     paymentMethod: PaymentMethod;
     paymentStatus: PaymentStatus;
     deliveryType: DeliveryType;
@@ -155,6 +157,7 @@ export function buildOrderCreatedWebhookPayload(params: {
         }
       : null,
     status: order.status,
+    source: order.source ?? OrderSource.RETAIL,
     paymentMethod: order.paymentMethod,
     paymentStatus: order.paymentStatus,
     deliveryType: order.deliveryType,

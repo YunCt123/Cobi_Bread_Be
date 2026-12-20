@@ -10,13 +10,28 @@ import {
   Min,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
-import { OrderStatus } from '@prisma/client';
+import { OrderSource, OrderStatus } from '@prisma/client';
 
 export class QueryOrdersDto {
   @ApiPropertyOptional({ enum: OrderStatus })
   @IsEnum(OrderStatus)
   @IsOptional()
   status?: OrderStatus;
+
+  @ApiPropertyOptional({
+    enum: OrderSource,
+    description: 'Lọc theo nguồn đơn: RETAIL | POS | B2B (chấp nhận cả chữ thường)',
+  })
+  @Transform(({ value }) =>
+    typeof value === 'string' && value.trim() !== ''
+      ? value.trim().toUpperCase()
+      : undefined,
+  )
+  @IsEnum(OrderSource, {
+    message: 'source phải là RETAIL, POS hoặc B2B',
+  })
+  @IsOptional()
+  source?: OrderSource;
 
   @ApiPropertyOptional()
   @IsString()

@@ -46,6 +46,24 @@ export class UpdateProductDto {
   @Type(() => Number)
   price?: number;
 
+  @ApiPropertyOptional({
+    nullable: true,
+    minimum: 0,
+    description: 'Giá sỉ B2B (VNĐ); truyền null để dùng chiết khấu sỉ mặc định',
+  })
+  @Transform(({ value }) =>
+    value === ''
+      ? null
+      : value === null || value === undefined
+        ? value
+        : Number(value),
+  )
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsInt({ message: 'Giá sỉ (wholesalePrice) phải là số nguyên' })
+  @Min(0, { message: 'Giá sỉ (wholesalePrice) phải lớn hơn hoặc bằng 0' })
+  @IsOptional()
+  wholesalePrice?: number | null;
+
   @ApiPropertyOptional({ minimum: 0, example: 50 })
   @IsInt({ message: 'Số lượng (quantity) phải là số nguyên' })
   @Min(0, { message: 'Số lượng (quantity) phải lớn hơn hoặc bằng 0' })

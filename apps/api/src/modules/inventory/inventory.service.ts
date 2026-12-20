@@ -736,16 +736,37 @@ export class InventoryService {
     };
   }
 
-  async getAlerts() {
-    await this.syncExpiredBatches();
+  async getAlerts(branchId?: string) {
+    const targetBranchId =
+      branchId && branchId.trim() !== '' && branchId.trim().toLowerCase() !== 'all'
+        ? branchId.trim()
+        : undefined;
+
+    if (targetBranchId) {
+      const branch = await this.prisma.branch.findUnique({
+        where: { id: targetBranchId },
+        select: { id: true },
+      });
+      if (!branch) {
+        throw new NotFoundException(
+          `Không tìm thấy chi nhánh với ID: ${targetBranchId}`,
+        );
+      }
+    }
+
+    await this.syncExpiredBatches(targetBranchId);
 
     const now = new Date();
     const twoDaysLater = new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000);
+    const branchFilter: Prisma.InventoryBatchWhereInput = targetBranchId
+      ? { branchId: targetBranchId }
+      : {};
 
     const [expiringBatches, expiredBatches, lowStockProducts] =
       await Promise.all([
         this.prisma.inventoryBatch.findMany({
           where: {
+            ...branchFilter,
             status: BatchStatus.AVAILABLE,
             quantity: { gt: 0 },
             expiresAt: {
@@ -775,6 +796,7 @@ export class InventoryService {
         }),
         this.prisma.inventoryBatch.findMany({
           where: {
+            ...branchFilter,
             status: BatchStatus.EXPIRED,
             quantity: { gt: 0 },
           },
@@ -798,28 +820,69 @@ export class InventoryService {
           },
           orderBy: { expiresAt: 'asc' },
         }),
-        this.prisma.product.findMany({
-          where: {
-            isActive: true,
-            quantity: { lte: 10 },
-          },
-          select: {
-            id: true,
-            name: true,
-            nameEn: true,
-            sku: true,
-            quantity: true,
-            storageType: true,
-            category: {
+        targetBranchId
+          ? this.prisma.product
+              .findMany({
+                where: { isActive: true },
+                select: {
+                  id: true,
+                  name: true,
+                  nameEn: true,
+                  sku: true,
+                  storageType: true,
+                  category: {
+                    select: {
+                      id: true,
+                      name: true,
+                      nameEn: true,
+                    },
+                  },
+                  inventoryBatches: {
+                    where: {
+                      branchId: targetBranchId,
+                      status: BatchStatus.AVAILABLE,
+                      quantity: { gt: 0 },
+                      expiresAt: { gt: now },
+                    },
+                    select: { quantity: true },
+                  },
+                },
+                orderBy: { name: 'asc' },
+              })
+              .then((products) =>
+                products
+                  .map(({ inventoryBatches, ...p }) => ({
+                    ...p,
+                    quantity: inventoryBatches.reduce(
+                      (sum, b) => sum + b.quantity,
+                      0,
+                    ),
+                  }))
+                  .filter((p) => p.quantity <= 10)
+                  .sort((a, b) => a.quantity - b.quantity),
+              )
+          : this.prisma.product.findMany({
+              where: {
+                isActive: true,
+                quantity: { lte: 10 },
+              },
               select: {
                 id: true,
                 name: true,
                 nameEn: true,
+                sku: true,
+                quantity: true,
+                storageType: true,
+                category: {
+                  select: {
+                    id: true,
+                    name: true,
+                    nameEn: true,
+                  },
+                },
               },
-            },
-          },
-          orderBy: { quantity: 'asc' },
-        }),
+              orderBy: { quantity: 'asc' },
+            }),
       ]);
 
     return {
