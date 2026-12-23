@@ -49,13 +49,20 @@ export class CreateOrderDto {
       PaymentMethod.COD,
       PaymentMethod.BANK_TRANSFER,
       PaymentMethod.VIETQR,
+      PaymentMethod.PAYOS,
     ],
     example: PaymentMethod.COD,
   })
   @IsIn(
-    [PaymentMethod.COD, PaymentMethod.BANK_TRANSFER, PaymentMethod.VIETQR],
+    [
+      PaymentMethod.COD,
+      PaymentMethod.BANK_TRANSFER,
+      PaymentMethod.VIETQR,
+      PaymentMethod.PAYOS,
+    ],
     {
-      message: 'paymentMethod chỉ chấp nhận COD, BANK_TRANSFER hoặc VIETQR',
+      message:
+        'paymentMethod chỉ chấp nhận COD, BANK_TRANSFER, VIETQR hoặc PAYOS',
     },
   )
   paymentMethod!: PaymentMethod;

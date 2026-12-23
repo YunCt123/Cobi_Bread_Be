@@ -13,6 +13,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
+import { serializeOrderBigInts } from '../../common/utils/serialize-bigint.util.js';
 import { OrdersService } from '../orders/orders.service.js';
 import { CreatePosOrderDto } from '../orders/dto/create-pos-order.dto.js';
 import {
@@ -214,7 +215,7 @@ export class StaffService {
       const subtotal = items.reduce((sum, it) => sum + it.lineTotal, 0);
       const totalItems = items.reduce((sum, it) => sum + it.quantity, 0);
       return {
-        ...order,
+        ...serializeOrderBigInts(order),
         staffName: order.staff?.fullName ?? null,
         subtotal,
         totalItems,

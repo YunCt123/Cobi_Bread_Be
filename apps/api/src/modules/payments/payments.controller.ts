@@ -10,8 +10,11 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
+import { JwtService } from '@nestjs/jwt';
 import {
   ApiBearerAuth,
   ApiHeader,
@@ -32,12 +35,20 @@ import {
   UpdateBranchPaymentConfigDto,
   UpsertBranchPaymentConfigDto,
 } from './dto/branch-payment-config.dto.js';
+import {
+  AssignPayosUnmatchedDto,
+  CreatePayosLinkDto,
+  QueryPayosUnmatchedDto,
+} from './dto/payos.dto.js';
 import { PaymentsService } from './payments.service.js';
 
 @ApiTags('Payments')
 @Controller('payments')
 export class PaymentsController {
-  constructor(private readonly paymentsService: PaymentsService) {}
+  constructor(
+    private readonly paymentsService: PaymentsService,
+    private readonly jwtService: JwtService,
+  ) {}
 
   @Get('banks')
   @HttpCode(HttpStatus.OK)
@@ -224,5 +235,99 @@ export class PaymentsController {
   })
   async verifyVnpayReturn(@Query() query: Record<string, unknown>) {
     return this.paymentsService.verifyVnpayReturn(query);
+  }
+
+  @Get('payos/status')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Kiểm tra trạng thái cấu hình payOS trên máy chủ (Public, chỉ trả { configured: boolean }, không lộ khóa)',
+  })
+  getPayosStatus() {
+    return this.paymentsService.getPayosStatus();
+  }
+
+  @Post('payos/create-link')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Tạo hoặc tái sử dụng link thanh toán payOS cho đơn PAYOS chưa thanh toán (Public + Optional JWT, số tiền lấy từ DB)',
+  })
+  async createPayosPaymentLink(
+    @Body() dto: CreatePayosLinkDto,
+    @Req() req: Request,
+  ) {
+    let userId: string | null = null;
+    const authHeader = req.headers.authorization;
+    if (
+      authHeader &&
+      typeof authHeader === 'string' &&
+      authHeader.startsWith('Bearer ')
+    ) {
+      try {
+        const decoded: any = await this.jwtService.verifyAsync(
+          authHeader.substring(7),
+        );
+        userId = decoded?.sub ?? decoded?.userId ?? null;
+      } catch {
+        userId = null;
+      }
+    }
+
+    const forwardedFor = req.headers['x-forwarded-for'];
+    const clientIp = String(
+      (Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor) ??
+        req.ip ??
+        req.socket?.remoteAddress ??
+        'unknown',
+    )
+      .split(',')[0]
+      .trim();
+
+    return this.paymentsService.createPayosPaymentLink(
+      dto.orderId,
+      userId,
+      clientIp,
+    );
+  }
+
+  @Post('payos/webhook')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Webhook nhận biến động thanh toán tự động từ payOS (xác thực chữ ký SDK webhooks.verify, idempotent, trả HTTP 200 nhanh)',
+  })
+  async handlePayosWebhook(@Body() body: Record<string, unknown>) {
+    return this.paymentsService.handlePayosWebhook(body);
+  }
+
+  @Get('payos/unmatched')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Danh sách giao dịch payOS chưa khớp / lệch tiền / không tìm thấy đơn để admin đối soát (ADMIN)',
+  })
+  listPayosUnmatched(@Query() query: QueryPayosUnmatchedDto) {
+    return this.paymentsService.listPayosUnmatched(query);
+  }
+
+  @Post('payos/unmatched/:id/assign')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Gán thủ công một giao dịch payOS chưa khớp vào đơn hàng (dùng lại markOrderPaidOnce, lưu confirmedById) (ADMIN)',
+  })
+  assignPayosUnmatched(
+    @Param('id') id: string,
+    @Body() dto: AssignPayosUnmatchedDto,
+    @CurrentUser('userId') adminUserId: string,
+  ) {
+    return this.paymentsService.assignPayosUnmatched(id, dto, adminUserId);
   }
 }

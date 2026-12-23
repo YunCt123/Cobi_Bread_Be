@@ -19,6 +19,7 @@ import { PaymentMethod, Role } from '@prisma/client';
 import { OrdersService } from './orders.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
+import { QuoteOrderDto } from './dto/quote-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
@@ -36,6 +37,33 @@ export class OrdersController {
     private readonly paymentsService: PaymentsService,
     private readonly jwtService: JwtService,
   ) {}
+
+  @Post('quote')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Tính lại giá giỏ hàng theo lô FEFO & giảm giá cận date tại chi nhánh (Public + Optional JWT nhận diện B2B)',
+  })
+  async quoteOrder(@Body() dto: QuoteOrderDto, @Req() req: Request) {
+    let userId: string | null = null;
+    const authHeader = req.headers.authorization;
+    if (
+      authHeader &&
+      typeof authHeader === 'string' &&
+      authHeader.startsWith('Bearer ')
+    ) {
+      const token = authHeader.substring(7);
+      try {
+        const decoded: any = await this.jwtService.verifyAsync(token);
+        userId = decoded?.sub ?? decoded?.userId ?? null;
+      } catch {
+        userId = null;
+      }
+    }
+
+    return this.ordersService.quoteOrder(dto, userId);
+  }
 
   @Post()
   @HttpCode(HttpStatus.CREATED)
@@ -89,7 +117,7 @@ export class OrdersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER xem chi nhánh mình & lọc theo staffId; STAFF chỉ xem đơn POS của chính mình, kèm staffName)',
+      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER & STAFF xem mọi đơn thuộc chi nhánh mình gồm online và POS; mặc định ẩn đơn đã lưu trữ trừ khi includeArchived=true)',
   })
   async findAll(
     @Query() query: QueryOrdersDto,
@@ -203,6 +231,66 @@ export class OrdersController {
     return this.ordersService.assignBranch(
       id,
       dto,
+      user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Post(':id/restore')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Khôi phục đơn hàng CANCELLED về trạng thái trước hủy (hoặc PENDING), kiểm tra & trừ lại tồn kho FEFO trong transaction (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
+  })
+  async restoreOrder(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.restoreOrder(
+      id,
+      user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Post(':id/recreate')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Tạo đơn mới ở trạng thái PENDING từ đơn CANCELLED (tính lại giá hiện tại gồm giảm cận date, giữ nguyên đơn gốc CANCELLED) (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
+  })
+  async recreateOrder(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.recreateOrder(
+      id,
+      user.role as Role,
+      user.userId,
+      user.branchId,
+    );
+  }
+
+  @Patch(':id/archive')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Lưu trữ đơn hàng CANCELLED để ẩn khỏi danh sách mặc định (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
+  })
+  async archiveOrder(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.archiveOrder(
+      id,
       user.role as Role,
       user.branchId,
     );

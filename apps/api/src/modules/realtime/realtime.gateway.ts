@@ -142,4 +142,21 @@ export class RealtimeGateway
     await client.join(targetRoom);
     return { ok: true, room: targetRoom };
   }
+
+  @SubscribeMessage('order:subscribe')
+  async handleOrderSubscribe(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: { orderId?: string } | undefined,
+  ): Promise<{ ok: boolean; room?: string; error?: string }> {
+    const orderId =
+      typeof body?.orderId === 'string' ? body.orderId.trim() : '';
+
+    if (!orderId) {
+      return { ok: false, error: 'orderId is required' };
+    }
+
+    const targetRoom = `order:${orderId}`;
+    await client.join(targetRoom);
+    return { ok: true, room: targetRoom };
+  }
 }

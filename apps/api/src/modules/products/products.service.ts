@@ -3,10 +3,16 @@ import {
   BadRequestException,
   NotFoundException,
   ConflictException,
+  Optional,
 } from '@nestjs/common';
 import { BatchStatus, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
+import { NearExpiryDiscountService } from '../near-expiry-discount/near-expiry-discount.service.js';
+import {
+  BranchNearExpiryConfigLike,
+  resolveNearExpiryBatchPricing,
+} from '../near-expiry-discount/near-expiry-pricing.helper.js';
 import { QueryProductDto } from './dto/query-product.dto.js';
 import { CreateProductDto } from './dto/create-product.dto.js';
 import { UpdateProductDto } from './dto/update-product.dto.js';
@@ -81,7 +87,109 @@ export class ProductsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly realtimeService: RealtimeService,
+    @Optional()
+    private readonly nearExpiryDiscountService?: NearExpiryDiscountService,
   ) {}
+
+  private async resolveBranchPricingForProducts(
+    branchId: string,
+    products: Array<{ id: string; price: number; wholesalePrice?: number | null }>,
+    viewerRole?: Role | null,
+  ) {
+    const normalizedBranchId = branchId.trim();
+    if (!normalizedBranchId || products.length === 0) {
+      return new Map<string, Record<string, unknown>>();
+    }
+
+    const now = new Date();
+    const productIds = products.map((p) => p.id);
+
+    const branchConfig: BranchNearExpiryConfigLike =
+      this.nearExpiryDiscountService
+        ? await this.nearExpiryDiscountService.loadBranchPricingConfig(
+            normalizedBranchId,
+          )
+        : { programEnabled: false, applyToB2b: false, rules: [] };
+
+    const batches = await this.prisma.inventoryBatch.findMany({
+      where: {
+        branchId: normalizedBranchId,
+        productId: { in: productIds },
+        status: BatchStatus.AVAILABLE,
+        quantity: { gt: 0 },
+        expiresAt: { gt: now },
+      },
+      orderBy: { expiresAt: 'asc' },
+      select: {
+        id: true,
+        productId: true,
+        batchCode: true,
+        quantity: true,
+        expiresAt: true,
+      },
+    });
+
+    const earliestByProduct = new Map<
+      string,
+      {
+        id: string;
+        batchCode: string;
+        quantity: number;
+        expiresAt: Date;
+        totalAvailableQty: number;
+      }
+    >();
+
+    for (const batch of batches) {
+      const existing = earliestByProduct.get(batch.productId);
+      if (!existing) {
+        earliestByProduct.set(batch.productId, {
+          id: batch.id,
+          batchCode: batch.batchCode,
+          quantity: batch.quantity,
+          expiresAt: batch.expiresAt,
+          totalAvailableQty: batch.quantity,
+        });
+      } else {
+        existing.totalAvailableQty += batch.quantity;
+      }
+    }
+
+    const result = new Map<string, Record<string, unknown>>();
+    for (const product of products) {
+      const fefo = earliestByProduct.get(product.id);
+      const pricing = resolveNearExpiryBatchPricing({
+        retailPrice: product.price,
+        wholesalePrice: product.wholesalePrice,
+        buyerRole: viewerRole,
+        branchConfig,
+        batchExpiresAt: fefo?.expiresAt ?? null,
+        now,
+      });
+
+      result.set(product.id, {
+        branchId: normalizedBranchId,
+        originalPrice: pricing.originalUnitPrice,
+        effectivePrice: pricing.unitPrice,
+        discountPercent: pricing.discountPercent,
+        nearExpiryDiscountAmount: pricing.nearExpiryUnitDiscount,
+        isNearExpiryApplied: pricing.isNearExpiryApplied,
+        discountReason: pricing.discountReason,
+        availableQty: fefo?.totalAvailableQty ?? 0,
+        isOutOfStock: !fefo || fefo.totalAvailableQty <= 0,
+        fefoBatchId: fefo?.id ?? null,
+        fefoBatchCode: fefo?.batchCode ?? null,
+        fefoBatchQuantity: fefo?.quantity ?? 0,
+        fefoExpiresAt: fefo?.expiresAt ?? null,
+        hoursRemaining:
+          pricing.hoursRemaining !== null
+            ? Math.round(pricing.hoursRemaining * 100) / 100
+            : null,
+      });
+    }
+
+    return result;
+  }
 
   async findAll(
     query: QueryProductDto,
@@ -157,10 +265,32 @@ export class ProductsService {
       }),
     ]);
 
+    const branchPricingMap = query.branchId?.trim()
+      ? await this.resolveBranchPricingForProducts(
+          query.branchId,
+          items,
+          options?.viewerRole,
+        )
+      : null;
+
     return {
-      data: items.map((item) =>
-        formatProduct(item, lang, includeQuantity, options?.viewerRole),
-      ),
+      data: items.map((item) => {
+        const formatted = formatProduct(
+          item,
+          lang,
+          includeQuantity,
+          options?.viewerRole,
+        );
+        const branchPricing = branchPricingMap?.get(item.id);
+        if (!branchPricing) {
+          return formatted;
+        }
+        return {
+          ...formatted,
+          effectivePrice: branchPricing.effectivePrice,
+          branchPricing,
+        };
+      }),
       meta: {
         total,
         page,
@@ -175,6 +305,7 @@ export class ProductsService {
     lang: string = 'vi',
     includeQuantity: boolean = false,
     viewerRole?: Role | null,
+    branchId?: string,
   ) {
     const product = await this.prisma.product.findUnique({
       where: { slug: slug.trim().toLowerCase() },
@@ -195,7 +326,24 @@ export class ProductsService {
       throw new NotFoundException(`Không tìm thấy sản phẩm với slug: ${slug}`);
     }
 
-    return formatProduct(product, lang, includeQuantity, viewerRole);
+    const formatted = formatProduct(product, lang, includeQuantity, viewerRole);
+    if (!branchId?.trim()) {
+      return formatted;
+    }
+
+    const branchPricingMap = await this.resolveBranchPricingForProducts(
+      branchId,
+      [product],
+      viewerRole,
+    );
+    const branchPricing = branchPricingMap.get(product.id);
+    return {
+      ...formatted,
+      ...(branchPricing && {
+        effectivePrice: branchPricing.effectivePrice,
+        branchPricing,
+      }),
+    };
   }
 
   async create(dto: CreateProductDto) {
