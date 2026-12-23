@@ -40,7 +40,7 @@ export class QueryOrdersDto {
 
   @ApiPropertyOptional({
     description:
-      'Lọc đơn POS theo nhân viên bán (ADMIN/BRANCH_MANAGER); STAFF tự khóa theo chính mình',
+      'Lọc đơn POS theo nhân viên bán (ADMIN/BRANCH_MANAGER/STAFF trong phạm vi chi nhánh)',
   })
   @IsString()
   @IsOptional()
@@ -83,6 +83,19 @@ export class QueryOrdersDto {
   ])
   @IsOptional()
   statusGroup?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Bao gồm các đơn đã hủy được lưu trữ (archivedAt != null). Mặc định false (ẩn đơn đã lưu trữ)',
+  })
+  @Transform(({ value }) => {
+    if (value === 'true' || value === true) return true;
+    if (value === 'false' || value === false) return false;
+    return undefined;
+  })
+  @IsBoolean()
+  @IsOptional()
+  includeArchived?: boolean;
 
   @ApiPropertyOptional({ description: 'Tìm theo mã đơn, tên/SĐT người nhận, email khách' })
   @IsString()

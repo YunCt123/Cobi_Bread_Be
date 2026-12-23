@@ -41,11 +41,20 @@ describe('OrdersService', () => {
     orderItem: {
       update: ReturnType<typeof vi.fn>;
       create: ReturnType<typeof vi.fn>;
+      deleteMany: ReturnType<typeof vi.fn>;
+      createMany: ReturnType<typeof vi.fn>;
     };
     order: {
       create: ReturnType<typeof vi.fn>;
       update: ReturnType<typeof vi.fn>;
       updateMany: ReturnType<typeof vi.fn>;
+      findUniqueOrThrow: ReturnType<typeof vi.fn>;
+    };
+    nearExpiryDiscountRule: {
+      findMany: ReturnType<typeof vi.fn>;
+    };
+    branchPaymentConfig: {
+      findUnique: ReturnType<typeof vi.fn>;
     };
   };
   let prismaMock: {
@@ -78,11 +87,20 @@ describe('OrdersService', () => {
       orderItem: {
         update: vi.fn(),
         create: vi.fn(),
+        deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
+        createMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
       order: {
         create: vi.fn(),
         update: vi.fn(),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        findUniqueOrThrow: vi.fn(),
+      },
+      nearExpiryDiscountRule: {
+        findMany: vi.fn().mockResolvedValue([]),
+      },
+      branchPaymentConfig: {
+        findUnique: vi.fn().mockResolvedValue({ isEnabled: true }),
       },
     };
     prismaMock = {
@@ -555,7 +573,7 @@ describe('OrdersService', () => {
 
     expect(prismaMock.order.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { branchId: 'branch-q7' },
+        where: { branchId: 'branch-q7', archivedAt: null },
       }),
     );
     expect((orders[0].items[0] as any).currentBranchRemainingQty).toBe(14);
@@ -1111,10 +1129,23 @@ describe('OrdersService', () => {
     );
     expect(staffOrders[0].staffName).toBe('Nguyễn An');
 
-    // STAFF requesting another staffId -> 403
-    await expect(
-      service.findAll({ staffId: 'staff-a2' }, Role.STAFF, 'branch-a', 'staff-a1'),
-    ).rejects.toThrow(ForbiddenException);
+    // Khớp chính sách a8496c0 (Mục C chốt #5): STAFF được xem/lọc mọi đơn thuộc chi nhánh mình kể cả POS đồng nghiệp
+    prismaMock.order.findMany.mockResolvedValueOnce([]);
+    await service.findAll(
+      { staffId: 'staff-a2' },
+      Role.STAFF,
+      'branch-a',
+      'staff-a1',
+    );
+    expect(prismaMock.order.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          branchId: 'branch-a',
+          staffId: 'staff-a2',
+          archivedAt: null,
+        }),
+      }),
+    );
 
     // 2. BRANCH_MANAGER can filter by staffId and sees staffName
     prismaMock.order.findMany.mockResolvedValueOnce([
@@ -1282,5 +1313,325 @@ describe('OrdersService', () => {
     expect(inferOrderSource({ staffId: null, userRole: null })).toBe(
       OrderSource.RETAIL,
     );
+  });
+
+  it('Mục C1: restoreOrder đủ kho khôi phục đúng trạng thái, trừ FEFO, reset REFUNDED/VietQR hết hạn về UNPAID + cấp paymentExpiresAt mới; restore lần 2 báo 400', async () => {
+    const expiredAt = new Date(Date.now() - 60_000);
+    const futureExpiry = new Date(Date.now() + 48 * 3_600_000);
+
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-cancelled-1',
+      orderCode: 'CB-20261224-1111',
+      branchId: 'branch-a',
+      userId: 'cust-1',
+      source: OrderSource.RETAIL,
+      status: OrderStatus.CANCELLED,
+      previousStatus: OrderStatus.CONFIRMED,
+      archivedAt: new Date(),
+      paymentMethod: PaymentMethod.VIETQR,
+      paymentStatus: PaymentStatus.REFUNDED,
+      paymentExpiresAt: expiredAt,
+      items: [
+        {
+          id: 'oi-old',
+          productId: 'prod-1',
+          batchId: 'batch-old',
+          quantity: 2,
+          unitPrice: 24000,
+          originalUnitPrice: 30000,
+          discountPercent: 20,
+          discountReason: 'NEAR_EXPIRY',
+          product: { id: 'prod-1', name: 'Bánh Tươi', storageType: StorageType.FRESH },
+        },
+      ],
+    });
+    txMock.order.updateMany.mockResolvedValueOnce({ count: 1 });
+    txMock.branch.findUnique.mockResolvedValueOnce({
+      id: 'branch-a',
+      name: 'CN A',
+      isActive: true,
+    });
+    txMock.product.findUnique.mockResolvedValueOnce({
+      id: 'prod-1',
+      name: 'Bánh Tươi',
+      quantity: 10,
+      isActive: true,
+      storageType: StorageType.FRESH,
+    });
+    txMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      { id: 'batch-new', quantity: 5, status: BatchStatus.AVAILABLE, expiresAt: futureExpiry },
+    ]);
+    txMock.inventoryBatch.update.mockResolvedValueOnce({});
+    txMock.product.update.mockResolvedValueOnce({});
+    txMock.order.findUniqueOrThrow.mockResolvedValueOnce({
+      id: 'ord-cancelled-1',
+      orderCode: 'CB-20261224-1111',
+      branchId: 'branch-a',
+      userId: 'cust-1',
+      status: OrderStatus.CONFIRMED,
+      archivedAt: null,
+      paymentMethod: PaymentMethod.VIETQR,
+      paymentStatus: PaymentStatus.UNPAID,
+      paymentExpiresAt: new Date(Date.now() + 2 * 3_600_000),
+      items: [{ id: 'oi-new', productId: 'prod-1', batchId: 'batch-new', quantity: 2, unitPrice: 24000 }],
+    });
+
+    const restored: any = await service.restoreOrder(
+      'ord-cancelled-1',
+      Role.STAFF,
+      'branch-a',
+    );
+
+    expect(restored.status).toBe(OrderStatus.CONFIRMED);
+    expect(restored.paymentStatus).toBe(PaymentStatus.UNPAID);
+    expect(restored.archivedAt).toBeNull();
+    expect(txMock.order.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'ord-cancelled-1', status: OrderStatus.CANCELLED },
+        data: expect.objectContaining({
+          status: OrderStatus.CONFIRMED,
+          archivedAt: null,
+          paymentStatus: PaymentStatus.UNPAID,
+          paymentExpiresAt: expect.any(Date),
+        }),
+      }),
+    );
+    expect(txMock.inventoryBatch.update).toHaveBeenCalledWith({
+      where: { id: 'batch-new' },
+      data: { quantity: { decrement: 2 } },
+    });
+
+    // Restore lần 2 khi đơn không còn CANCELLED -> 400
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-cancelled-1',
+      branchId: 'branch-a',
+      status: OrderStatus.CONFIRMED,
+      items: [],
+    });
+    await expect(
+      service.restoreOrder('ord-cancelled-1', Role.STAFF, 'branch-a'),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('Mục C2: restoreOrder thiếu kho trả 409 Conflict, không trừ kho và không khôi phục một phần', async () => {
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-low-stock',
+      branchId: 'branch-a',
+      status: OrderStatus.CANCELLED,
+      previousStatus: OrderStatus.PENDING,
+      paymentMethod: PaymentMethod.COD,
+      paymentStatus: PaymentStatus.UNPAID,
+      items: [
+        {
+          id: 'oi-1',
+          productId: 'prod-1',
+          quantity: 10,
+          unitPrice: 30000,
+          product: { id: 'prod-1', name: 'Bánh Kem', storageType: StorageType.FRESH },
+        },
+      ],
+    });
+    txMock.order.updateMany.mockResolvedValueOnce({ count: 1 });
+    txMock.branch.findUnique.mockResolvedValueOnce({
+      id: 'branch-a',
+      name: 'CN A',
+      isActive: true,
+    });
+    txMock.product.findUnique.mockResolvedValueOnce({
+      id: 'prod-1',
+      name: 'Bánh Kem',
+      quantity: 3,
+      isActive: true,
+    });
+    txMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      {
+        id: 'batch-1',
+        quantity: 3,
+        status: BatchStatus.AVAILABLE,
+        expiresAt: new Date(Date.now() + 24 * 3_600_000),
+      },
+    ]);
+
+    await expect(
+      service.restoreOrder('ord-low-stock', Role.BRANCH_MANAGER, 'branch-a'),
+    ).rejects.toThrow(/Không đủ tồn kho.*Bánh Kem/);
+    expect(txMock.inventoryBatch.update).not.toHaveBeenCalled();
+    expect(txMock.orderItem.createMany).not.toHaveBeenCalled();
+  });
+
+  it('Mục C3: recreateOrder tạo đơn mới PENDING với mã mới, tính lại giá hiện tại (gồm giảm cận date), giữ nguyên đơn gốc CANCELLED, và POS giữ source POS + CASH không bắt email', async () => {
+    const in10h = new Date(Date.now() + 10 * 3_600_000);
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-pos-cancelled',
+      orderCode: 'POS-20261220-1234',
+      branchId: 'branch-a',
+      userId: null,
+      staffId: 'staff-1',
+      source: OrderSource.POS,
+      status: OrderStatus.CANCELLED,
+      paymentMethod: PaymentMethod.CASH,
+      paymentStatus: PaymentStatus.REFUNDED,
+      deliveryType: DeliveryType.PICKUP,
+      customerEmail: null,
+      shippingAddress: { type: 'POS', recipientName: 'Khách quầy' },
+      note: 'Ít đường',
+      items: [
+        {
+          id: 'oi-old',
+          productId: 'prod-1',
+          quantity: 2,
+          unitPrice: 30000, // giá cũ trước khi cận date
+        },
+      ],
+    });
+    txMock.branch.findUnique.mockResolvedValueOnce({
+      id: 'branch-a',
+      name: 'CN A',
+      isActive: true,
+      nearExpiryDiscountEnabled: true,
+      nearExpiryApplyB2b: false,
+    });
+    txMock.nearExpiryDiscountRule.findMany.mockResolvedValueOnce([
+      { hoursBeforeExpiry: 24, discountPercent: 40, isActive: true },
+    ]);
+    txMock.product.findUnique.mockResolvedValueOnce({
+      id: 'prod-1',
+      name: 'Bánh Mì Kem',
+      price: 30000,
+      wholesalePrice: 22000,
+      quantity: 20,
+      isActive: true,
+      storageType: StorageType.FRESH,
+    });
+    txMock.inventoryBatch.findMany.mockResolvedValueOnce([
+      {
+        id: 'batch-near',
+        quantity: 10,
+        status: BatchStatus.AVAILABLE,
+        expiresAt: in10h,
+      },
+    ]);
+    txMock.inventoryBatch.update.mockResolvedValueOnce({});
+    txMock.product.update.mockResolvedValueOnce({});
+    txMock.order.create.mockImplementationOnce(async ({ data }: any) => ({
+      id: 'ord-pos-new',
+      createdAt: new Date(),
+      ...data,
+      items: data.items.create,
+    }));
+
+    const recreated: any = await service.recreateOrder(
+      'ord-pos-cancelled',
+      Role.STAFF,
+      'staff-2',
+      'branch-a',
+    );
+
+    expect(recreated.id).toBe('ord-pos-new');
+    expect(recreated.orderCode).not.toBe('POS-20261220-1234');
+    expect(recreated.orderCode.startsWith('POS-')).toBe(true);
+    expect(recreated.status).toBe(OrderStatus.PENDING);
+    expect(recreated.source).toBe(OrderSource.POS);
+    expect(recreated.paymentMethod).toBe(PaymentMethod.CASH);
+    expect(recreated.customerEmail).toBeNull();
+    expect(recreated.recreatedFromOrderId).toBe('ord-pos-cancelled');
+    // Giá hiện tại áp giảm cận date 40%: 30,000 * 0.6 = 18,000 * 2 = 36,000
+    expect(recreated.items[0].unitPrice).toBe(18000);
+    expect(recreated.items[0].discountPercent).toBe(40);
+    expect(recreated.totalAmount).toBe(36000);
+    // Đơn gốc không bị update
+    expect(txMock.order.update).not.toHaveBeenCalled();
+  });
+
+  it('Mục C4 & C5: archiveOrder ẩn khỏi danh sách mặc định, includeArchived=true hiện lại; chéo chi nhánh -> 404, CUSTOMER/B2B -> 403, đơn chưa hủy -> 400', async () => {
+    // Archive thành công
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-c-1',
+      orderCode: 'CB-1',
+      branchId: 'branch-a',
+      status: OrderStatus.CANCELLED,
+      archivedAt: null,
+      items: [],
+    });
+    const archivedTime = new Date('2026-12-24T01:00:00.000Z');
+    prismaMock.order.update.mockResolvedValueOnce({
+      id: 'ord-c-1',
+      orderCode: 'CB-1',
+      branchId: 'branch-a',
+      status: OrderStatus.CANCELLED,
+      archivedAt: archivedTime,
+      items: [],
+    });
+
+    const archived: any = await service.archiveOrder(
+      'ord-c-1',
+      Role.ADMIN,
+      null,
+    );
+    expect(archived.archivedAt).toEqual(archivedTime);
+
+    // findAll mặc định lọc archivedAt: null
+    prismaMock.order.findMany.mockResolvedValueOnce([]);
+    await service.findAll({}, Role.ADMIN, null, 'admin-1');
+    expect(prismaMock.order.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ archivedAt: null }),
+      }),
+    );
+
+    // findAll includeArchived=true không gán archivedAt: null
+    prismaMock.order.findMany.mockResolvedValueOnce([]);
+    await service.findAll(
+      { includeArchived: true },
+      Role.BRANCH_MANAGER,
+      'branch-a',
+      'mgr-a',
+    );
+    const lastWhere = prismaMock.order.findMany.mock.calls.at(-1)?.[0]?.where;
+    expect(lastWhere.archivedAt).toBeUndefined();
+    expect(lastWhere.branchId).toBe('branch-a');
+
+    // Chéo chi nhánh -> 404 thống nhất
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-branch-b',
+      branchId: 'branch-b',
+      status: OrderStatus.CANCELLED,
+      items: [],
+    });
+    await expect(
+      service.archiveOrder('ord-branch-b', Role.BRANCH_MANAGER, 'branch-a'),
+    ).rejects.toThrow(NotFoundException);
+
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-branch-b',
+      branchId: 'branch-b',
+      status: OrderStatus.CANCELLED,
+      items: [],
+    });
+    await expect(
+      service.restoreOrder('ord-branch-b', Role.STAFF, 'branch-a'),
+    ).rejects.toThrow(NotFoundException);
+
+    // CUSTOMER / B2B -> 403
+    await expect(
+      service.restoreOrder('ord-c-1', Role.CUSTOMER, null),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(
+      service.recreateOrder('ord-c-1', Role.B2B, 'b2b-1', null),
+    ).rejects.toThrow(ForbiddenException);
+    await expect(
+      service.archiveOrder('ord-c-1', Role.CUSTOMER, null),
+    ).rejects.toThrow(ForbiddenException);
+
+    // Đơn chưa hủy (PENDING) -> 400
+    prismaMock.order.findUnique.mockResolvedValueOnce({
+      id: 'ord-pending',
+      branchId: 'branch-a',
+      status: OrderStatus.PENDING,
+      items: [],
+    });
+    await expect(
+      service.archiveOrder('ord-pending', Role.ADMIN, null),
+    ).rejects.toThrow(BadRequestException);
   });
 });

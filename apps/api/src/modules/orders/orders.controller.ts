@@ -117,7 +117,7 @@ export class OrdersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER xem chi nhánh mình & lọc theo staffId; STAFF chỉ xem đơn POS của chính mình, kèm staffName)',
+      'Danh sách đơn hàng quản trị (ADMIN xem tất cả; BRANCH_MANAGER & STAFF xem mọi đơn thuộc chi nhánh mình gồm online và POS; mặc định ẩn đơn đã lưu trữ trừ khi includeArchived=true)',
   })
   async findAll(
     @Query() query: QueryOrdersDto,
@@ -231,6 +231,66 @@ export class OrdersController {
     return this.ordersService.assignBranch(
       id,
       dto,
+      user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Post(':id/restore')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Khôi phục đơn hàng CANCELLED về trạng thái trước hủy (hoặc PENDING), kiểm tra & trừ lại tồn kho FEFO trong transaction (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
+  })
+  async restoreOrder(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.restoreOrder(
+      id,
+      user.role as Role,
+      user.branchId,
+    );
+  }
+
+  @Post(':id/recreate')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @HttpCode(HttpStatus.CREATED)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Tạo đơn mới ở trạng thái PENDING từ đơn CANCELLED (tính lại giá hiện tại gồm giảm cận date, giữ nguyên đơn gốc CANCELLED) (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
+  })
+  async recreateOrder(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.recreateOrder(
+      id,
+      user.role as Role,
+      user.userId,
+      user.branchId,
+    );
+  }
+
+  @Patch(':id/archive')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN, Role.BRANCH_MANAGER, Role.STAFF)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Lưu trữ đơn hàng CANCELLED để ẩn khỏi danh sách mặc định (ADMIN / BRANCH_MANAGER / STAFF đúng chi nhánh)',
+  })
+  async archiveOrder(
+    @Param('id') id: string,
+    @CurrentUser() user: CurrentUserPayload,
+  ) {
+    return this.ordersService.archiveOrder(
+      id,
       user.role as Role,
       user.branchId,
     );
