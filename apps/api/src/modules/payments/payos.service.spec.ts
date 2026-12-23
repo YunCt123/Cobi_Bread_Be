@@ -395,4 +395,12 @@ describe('PayOS integration (PaymentsService + PayosService)', () => {
     expect(created.accountNumber).toBe('11223344');
     expect(prismaMock.order.update).toHaveBeenCalledTimes(2);
   });
+
+  it('7. getPayosStatus trả đúng { configured: boolean } không lộ bất kỳ khóa nào', () => {
+    payosMock.isConfigured.mockReturnValueOnce(true);
+    expect(service.getPayosStatus()).toEqual({ configured: true });
+
+    payosMock.isConfigured.mockReturnValueOnce(false);
+    expect(service.getPayosStatus()).toEqual({ configured: false });
+  });
 });

@@ -1634,4 +1634,79 @@ describe('OrdersService', () => {
       service.archiveOrder('ord-pending', Role.ADMIN, null),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('serialize BigInt payosOrderCode sang number trên findAll/findOne/getMyOrders/assignBranch không gây lỗi JSON.stringify', async () => {
+    const bigPayosCode = BigInt('1735000001234');
+    const payosOrderRow = {
+      id: 'ord-payos-bigint',
+      orderCode: 'CB-20261224-9999',
+      branchId: 'branch-a',
+      userId: 'cust-1',
+      status: OrderStatus.PENDING,
+      paymentMethod: PaymentMethod.PAYOS,
+      paymentStatus: PaymentStatus.UNPAID,
+      payosOrderCode: bigPayosCode,
+      totalAmount: 120000,
+      items: [
+        {
+          id: 'oi-1',
+          productId: 'prod-1',
+          quantity: 4,
+          unitPrice: 30000,
+        },
+      ],
+    };
+
+    // 1. findAll (paginated)
+    (prismaMock.order as any).count = vi.fn().mockResolvedValueOnce(1);
+    prismaMock.order.findMany.mockResolvedValueOnce([payosOrderRow]);
+    (prismaMock.order as any).groupBy = vi
+      .fn()
+      .mockResolvedValueOnce([{ status: OrderStatus.PENDING, _count: { _all: 1 } }])
+      .mockResolvedValueOnce([{ source: OrderSource.RETAIL, _count: { _all: 1 } }]);
+    prismaMock.order.findMany.mockResolvedValueOnce([]);
+
+    const listRes: any = await service.findAll(
+      { page: 1, limit: 10 },
+      Role.ADMIN,
+      null,
+      'admin-1',
+    );
+    expect(listRes.data[0].payosOrderCode).toBe(1735000001234);
+    expect(typeof listRes.data[0].payosOrderCode).toBe('number');
+    expect(() => JSON.stringify(listRes)).not.toThrow();
+
+    // 2. findOne
+    prismaMock.order.findUnique.mockResolvedValueOnce(payosOrderRow);
+    const oneRes: any = await service.findOne(
+      'ord-payos-bigint',
+      Role.ADMIN,
+      'admin-1',
+      null,
+    );
+    expect(oneRes.payosOrderCode).toBe(1735000001234);
+    expect(() => JSON.stringify(oneRes)).not.toThrow();
+
+    // 3. getMyOrders
+    prismaMock.order.findMany.mockResolvedValueOnce([payosOrderRow]);
+    const myRes: any = await service.getMyOrders('cust-1');
+    expect(myRes[0].payosOrderCode).toBe(1735000001234);
+    expect(() => JSON.stringify(myRes)).not.toThrow();
+
+    // 4. assignBranch
+    prismaMock.order.findUnique.mockResolvedValueOnce(payosOrderRow);
+    prismaMock.branch.findUnique.mockResolvedValueOnce({ id: 'branch-b' });
+    prismaMock.order.update.mockResolvedValueOnce({
+      ...payosOrderRow,
+      branchId: 'branch-b',
+    });
+    const assignedRes: any = await service.assignBranch(
+      'ord-payos-bigint',
+      { branchId: 'branch-b' },
+      Role.ADMIN,
+      null,
+    );
+    expect(assignedRes.payosOrderCode).toBe(1735000001234);
+    expect(() => JSON.stringify(assignedRes)).not.toThrow();
+  });
 });

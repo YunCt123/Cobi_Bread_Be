@@ -24,6 +24,10 @@ import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import {
+  serializeBigIntCode,
+  serializeOrderBigInts,
+} from '../../common/utils/serialize-bigint.util.js';
+import {
   buildOrderCreatedWebhookPayload,
   buildWebhookItemsFromOrderItems,
 } from '../orders/order-notification.helper.js';
@@ -699,7 +703,7 @@ export class PaymentsService {
       return {
         transitioned: false,
         alreadyPaid: true,
-        order: existing,
+        order: serializeOrderBigInts(existing),
       };
     }
 
@@ -794,7 +798,7 @@ export class PaymentsService {
       return {
         transitioned: false,
         alreadyPaid: current?.paymentStatus === PaymentStatus.PAID,
-        order: current ?? existing,
+        order: serializeOrderBigInts(current ?? existing),
       };
     }
 
@@ -903,7 +907,7 @@ export class PaymentsService {
     return {
       transitioned: true,
       alreadyPaid: false,
-      order: updated,
+      order: serializeOrderBigInts(updated),
     };
   }
 
@@ -1695,6 +1699,12 @@ export class PaymentsService {
     return this.payosService;
   }
 
+  getPayosStatus(): { configured: boolean } {
+    return {
+      configured: Boolean(this.payosService?.isConfigured()),
+    };
+  }
+
   private async recordUnmatchedPayment(params: {
     reference: string;
     paymentLinkId?: string | null;
@@ -2109,10 +2119,7 @@ export class PaymentsService {
     return {
       data: rows.map((row) => ({
         ...row,
-        orderCode:
-          row.orderCode !== null && row.orderCode !== undefined
-            ? Number(row.orderCode)
-            : null,
+        orderCode: serializeBigIntCode(row.orderCode),
       })),
       meta: {
         total,
@@ -2171,11 +2178,7 @@ export class PaymentsService {
     return {
       unmatched: {
         ...updatedUnmatched,
-        orderCode:
-          updatedUnmatched.orderCode !== null &&
-          updatedUnmatched.orderCode !== undefined
-            ? Number(updatedUnmatched.orderCode)
-            : null,
+        orderCode: serializeBigIntCode(updatedUnmatched.orderCode),
       },
       order: {
         orderId: paidResult.order.id,

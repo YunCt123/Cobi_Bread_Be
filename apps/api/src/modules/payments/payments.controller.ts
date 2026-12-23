@@ -237,6 +237,16 @@ export class PaymentsController {
     return this.paymentsService.verifyVnpayReturn(query);
   }
 
+  @Get('payos/status')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Kiểm tra trạng thái cấu hình payOS trên máy chủ (Public, chỉ trả { configured: boolean }, không lộ khóa)',
+  })
+  getPayosStatus() {
+    return this.paymentsService.getPayosStatus();
+  }
+
   @Post('payos/create-link')
   @HttpCode(HttpStatus.OK)
   @ApiBearerAuth()

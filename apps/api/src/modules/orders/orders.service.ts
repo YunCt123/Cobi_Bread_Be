@@ -27,6 +27,7 @@ import {
 import { calculateQrPaymentExpiresAt } from '../payments/payments.service.js';
 import { inferOrderSource } from '../products/product-pricing.helper.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
+import { serializeOrderBigInts } from '../../common/utils/serialize-bigint.util.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { CreatePosOrderDto } from './dto/create-pos-order.dto.js';
 import { QuoteOrderDto } from './dto/quote-order.dto.js';
@@ -680,7 +681,7 @@ export class OrdersService {
       });
     }
 
-    return createdOrder;
+    return serializeOrderBigInts(createdOrder);
   }
 
   /**
@@ -905,7 +906,7 @@ export class OrdersService {
       },
     });
     return orders.map((o) => ({
-      ...o,
+      ...serializeOrderBigInts(o),
       source: inferOrderSource({
         source: (o as any).source,
         staffId: (o as any).staffId,
@@ -969,7 +970,7 @@ export class OrdersService {
     const totalItems = items.reduce((sum, it) => sum + it.quantity, 0);
 
     return {
-      ...order,
+      ...serializeOrderBigInts(order as any),
       source,
       customerName,
       customerPhone,
@@ -1415,7 +1416,7 @@ export class OrdersService {
       action: 'branch_assigned',
     });
 
-    return updated;
+    return serializeOrderBigInts(updated);
   }
 
   async updateStatus(
