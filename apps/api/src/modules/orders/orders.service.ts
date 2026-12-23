@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ForbiddenException,
+  Optional,
 } from '@nestjs/common';
 import {
   BatchStatus,
@@ -17,14 +18,17 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
-import { calculateQrPaymentExpiresAt } from '../payments/payments.service.js';
+import { NearExpiryDiscountService } from '../near-expiry-discount/near-expiry-discount.service.js';
 import {
-  inferOrderSource,
-  resolveEffectiveUnitPriceForRole,
-} from '../products/product-pricing.helper.js';
+  BranchNearExpiryConfigLike,
+  resolveNearExpiryBatchPricing,
+} from '../near-expiry-discount/near-expiry-pricing.helper.js';
+import { calculateQrPaymentExpiresAt } from '../payments/payments.service.js';
+import { inferOrderSource } from '../products/product-pricing.helper.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
 import { CreatePosOrderDto } from './dto/create-pos-order.dto.js';
+import { QuoteOrderDto } from './dto/quote-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
@@ -39,13 +43,63 @@ import {
   resolveOrderBreakdown,
 } from './shipping-fee.helper.js';
 
+const ORDER_TRANSACTION_OPTIONS = {
+  timeout: 20000,
+  maxWait: 10000,
+} as const;
+
 @Injectable()
 export class OrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly n8nService: N8nService,
     private readonly realtimeService: RealtimeService,
+    @Optional()
+    private readonly nearExpiryDiscountService?: NearExpiryDiscountService,
   ) {}
+
+  private async loadBranchNearExpiryConfig(
+    tx: Prisma.TransactionClient | PrismaService,
+    branch: {
+      id: string;
+      nearExpiryDiscountEnabled?: boolean | null;
+      nearExpiryApplyB2b?: boolean | null;
+    },
+  ): Promise<BranchNearExpiryConfigLike> {
+    if (!branch.nearExpiryDiscountEnabled) {
+      return {
+        programEnabled: false,
+        applyToB2b: Boolean(branch.nearExpiryApplyB2b),
+        rules: [],
+      };
+    }
+
+    const db = tx as any;
+    const rules = db?.nearExpiryDiscountRule?.findMany
+      ? await db.nearExpiryDiscountRule.findMany({
+          where: { branchId: branch.id, isActive: true },
+          orderBy: { hoursBeforeExpiry: 'asc' },
+          select: {
+            hoursBeforeExpiry: true,
+            discountPercent: true,
+            isActive: true,
+          },
+        })
+      : this.nearExpiryDiscountService
+        ? (
+            await this.nearExpiryDiscountService.loadBranchPricingConfig(
+              branch.id,
+              tx,
+            )
+          ).rules
+        : [];
+
+    return {
+      programEnabled: true,
+      applyToB2b: Boolean(branch.nearExpiryApplyB2b),
+      rules,
+    };
+  }
 
   private async attachCurrentBranchRemainingQty<
     T extends {
@@ -107,6 +161,7 @@ export class OrdersService {
   /**
    * Trừ tồn kho FEFO dùng chung cho cả đơn đặt online (`createOrder`) và đơn bán tại quầy POS (`createPosOrder`).
    * Phải được gọi bên trong `prisma.$transaction`.
+   * Áp dụng giảm giá lô cận date theo từng lô FEFO được xuất (phần tràn sang lô thường tính giá gốc).
    */
   private async deductAvailableBatchesFefo(
     tx: Prisma.TransactionClient,
@@ -115,6 +170,7 @@ export class OrdersService {
     items: Array<{ productId: string; quantity: number }>,
     now: Date,
     buyerRole?: Role | null,
+    branchPricingConfig?: BranchNearExpiryConfigLike | null,
   ) {
     // Gộp số lượng nếu client gửi trùng productId
     const itemQuantityMap = new Map<string, number>();
@@ -128,6 +184,10 @@ export class OrdersService {
       batchId: string;
       quantity: number;
       unitPrice: number;
+      originalUnitPrice: number;
+      discountPercent: number;
+      nearExpiryDiscountAmount: number;
+      discountReason: string | null;
     }> = [];
 
     const webhookItems: Array<{
@@ -173,15 +233,21 @@ export class OrdersService {
         );
       }
 
-      const effectiveUnitPrice = resolveEffectiveUnitPriceForRole(
-        product,
-        buyerRole,
-      );
-
       let remainingToDeduct = requestedQuantity;
+      let productLineTotal = 0;
+
       for (const batch of availableBatches) {
         if (remainingToDeduct <= 0) break;
         const deductAmount = Math.min(batch.quantity, remainingToDeduct);
+
+        const batchPricing = resolveNearExpiryBatchPricing({
+          retailPrice: product.price,
+          wholesalePrice: product.wholesalePrice,
+          buyerRole,
+          branchConfig: branchPricingConfig,
+          batchExpiresAt: batch.expiresAt,
+          now,
+        });
 
         await tx.inventoryBatch.update({
           where: { id: batch.id },
@@ -192,9 +258,15 @@ export class OrdersService {
           productId,
           batchId: batch.id,
           quantity: deductAmount,
-          unitPrice: effectiveUnitPrice,
+          unitPrice: batchPricing.unitPrice,
+          originalUnitPrice: batchPricing.originalUnitPrice,
+          discountPercent: batchPricing.discountPercent,
+          nearExpiryDiscountAmount:
+            batchPricing.nearExpiryUnitDiscount * deductAmount,
+          discountReason: batchPricing.discountReason,
         });
 
+        productLineTotal += deductAmount * batchPricing.unitPrice;
         remainingToDeduct -= deductAmount;
       }
 
@@ -211,8 +283,11 @@ export class OrdersService {
         productId,
         name: product.name,
         quantity: requestedQuantity,
-        unitPrice: effectiveUnitPrice,
-        lineTotal: requestedQuantity * effectiveUnitPrice,
+        unitPrice:
+          requestedQuantity > 0
+            ? Math.round(productLineTotal / requestedQuantity)
+            : product.price,
+        lineTotal: productLineTotal,
         storageType: product.storageType,
         remainingBranchStock: availableQty - requestedQuantity,
       });
@@ -222,8 +297,179 @@ export class OrdersService {
       (sum, it) => sum + it.quantity * it.unitPrice,
       0,
     );
+    const originalSubtotal = orderItemsToCreate.reduce(
+      (sum, it) => sum + it.quantity * it.originalUnitPrice,
+      0,
+    );
+    const nearExpiryDiscountTotal = orderItemsToCreate.reduce(
+      (sum, it) => sum + it.nearExpiryDiscountAmount,
+      0,
+    );
 
-    return { orderItemsToCreate, webhookItems, subtotal };
+    return {
+      orderItemsToCreate,
+      webhookItems,
+      subtotal,
+      originalSubtotal,
+      nearExpiryDiscountTotal,
+    };
+  }
+
+  /**
+   * Tính lại giá giỏ hàng (read-only) theo đúng lô FEFO và cấu hình giảm giá cận date của chi nhánh.
+   * Công khai + Optional JWT để nhận diện B2B. Khớp 100% logic với `createOrder` / `createPosOrder`.
+   */
+  async quoteOrder(dto: QuoteOrderDto, userId?: string | null) {
+    const normalizedBranchId = dto.branchId.trim();
+    const now = new Date();
+
+    const branch = await this.prisma.branch.findUnique({
+      where: { id: normalizedBranchId },
+    });
+    if (!branch || !branch.isActive) {
+      throw new NotFoundException(
+        `Chi nhánh với ID '${normalizedBranchId}' không tồn tại hoặc đang ngừng hoạt động`,
+      );
+    }
+
+    let buyerRole: Role | null = null;
+    if (userId && (this.prisma as any).user?.findUnique) {
+      const buyer = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { id: true, role: true, isActive: true },
+      });
+      if (buyer && buyer.isActive !== false) {
+        buyerRole = buyer.role;
+      }
+    }
+
+    const branchPricingConfig = await this.loadBranchNearExpiryConfig(
+      this.prisma,
+      branch,
+    );
+
+    const itemQuantityMap = new Map<string, number>();
+    for (const item of dto.items) {
+      itemQuantityMap.set(
+        item.productId,
+        (itemQuantityMap.get(item.productId) ?? 0) + item.quantity,
+      );
+    }
+
+    const quotedLines: Array<{
+      productId: string;
+      productName: string;
+      batchId: string;
+      batchCode: string;
+      expiresAt: Date;
+      quantity: number;
+      originalUnitPrice: number;
+      unitPrice: number;
+      discountPercent: number;
+      nearExpiryDiscountAmount: number;
+      discountReason: string | null;
+      lineTotal: number;
+    }> = [];
+
+    for (const [productId, requestedQuantity] of itemQuantityMap.entries()) {
+      const product = await this.prisma.product.findUnique({
+        where: { id: productId },
+      });
+
+      if (!product || !product.isActive) {
+        throw new NotFoundException(
+          `Sản phẩm với ID '${productId}' không tồn tại hoặc đã ngừng kinh doanh`,
+        );
+      }
+
+      const availableBatches = await this.prisma.inventoryBatch.findMany({
+        where: {
+          branchId: normalizedBranchId,
+          productId,
+          status: BatchStatus.AVAILABLE,
+          quantity: { gt: 0 },
+          expiresAt: { gt: now },
+        },
+        orderBy: { expiresAt: 'asc' },
+      });
+
+      const availableQty = availableBatches.reduce(
+        (sum, b) => sum + b.quantity,
+        0,
+      );
+      if (requestedQuantity > availableQty) {
+        throw new BadRequestException(
+          `Sản phẩm '${product.name}' tại chi nhánh '${branch.name}' không đủ tồn kho khả dụng (Yêu cầu: ${requestedQuantity}, Tối đa còn lại: ${availableQty})`,
+        );
+      }
+
+      let remaining = requestedQuantity;
+      for (const batch of availableBatches) {
+        if (remaining <= 0) break;
+        const qty = Math.min(batch.quantity, remaining);
+        const pricing = resolveNearExpiryBatchPricing({
+          retailPrice: product.price,
+          wholesalePrice: product.wholesalePrice,
+          buyerRole,
+          branchConfig: branchPricingConfig,
+          batchExpiresAt: batch.expiresAt,
+          now,
+        });
+
+        quotedLines.push({
+          productId,
+          productName: product.name,
+          batchId: batch.id,
+          batchCode: batch.batchCode,
+          expiresAt: batch.expiresAt,
+          quantity: qty,
+          originalUnitPrice: pricing.originalUnitPrice,
+          unitPrice: pricing.unitPrice,
+          discountPercent: pricing.discountPercent,
+          nearExpiryDiscountAmount: pricing.nearExpiryUnitDiscount * qty,
+          discountReason: pricing.discountReason,
+          lineTotal: qty * pricing.unitPrice,
+        });
+        remaining -= qty;
+      }
+    }
+
+    const originalSubtotal = quotedLines.reduce(
+      (sum, l) => sum + l.quantity * l.originalUnitPrice,
+      0,
+    );
+    const subtotal = quotedLines.reduce((sum, l) => sum + l.lineTotal, 0);
+    const nearExpiryDiscountTotal = quotedLines.reduce(
+      (sum, l) => sum + l.nearExpiryDiscountAmount,
+      0,
+    );
+    const discountAmount = Math.min(
+      Math.max(0, dto.discountAmount ?? 0),
+      subtotal,
+    );
+    const deliveryType = dto.deliveryType ?? DeliveryType.PICKUP;
+    const shippingFee = calculateShippingFee(deliveryType);
+    const totalAmount = calculateOrderTotalAmount(
+      subtotal,
+      discountAmount,
+      shippingFee,
+    );
+
+    return {
+      branchId: branch.id,
+      source: buyerRole === Role.B2B ? OrderSource.B2B : OrderSource.RETAIL,
+      programEnabled: branchPricingConfig.programEnabled,
+      applyToB2b: branchPricingConfig.applyToB2b,
+      deliveryType,
+      items: quotedLines,
+      originalSubtotal,
+      nearExpiryDiscountTotal,
+      subtotal,
+      discountAmount,
+      shippingFee,
+      totalAmount,
+      quotedAt: now.toISOString(),
+    };
   }
 
   async createOrder(dto: CreateOrderDto, userId?: string | null) {
@@ -290,6 +536,10 @@ export class OrdersService {
       }
 
       // 2. Kiểm tra tồn kho khả dụng (AVAILABLE & chưa hết hạn) tại chi nhánh & trừ FEFO ngay trong transaction
+      const branchPricingConfig = await this.loadBranchNearExpiryConfig(
+        tx,
+        branch,
+      );
       const fefoResult = await this.deductAvailableBatchesFefo(
         tx,
         normalizedBranchId,
@@ -297,6 +547,7 @@ export class OrdersService {
         dto.items,
         now,
         buyerRole,
+        branchPricingConfig,
       );
       const orderItemsToCreate = fefoResult.orderItemsToCreate;
       webhookItems = fefoResult.webhookItems;
@@ -390,7 +641,7 @@ export class OrdersService {
           },
         },
       });
-    });
+    }, ORDER_TRANSACTION_OPTIONS);
 
     // Chỉ bắn webhook order-created ngay khi tạo đối với đơn COD / CASH.
     // Đơn BANK_TRANSFER / VIETQR chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
@@ -475,12 +726,18 @@ export class OrdersService {
         );
       }
 
+      const branchPricingConfig = await this.loadBranchNearExpiryConfig(
+        tx,
+        branch,
+      );
       const fefoResult = await this.deductAvailableBatchesFefo(
         tx,
         staffBranchId,
         branch.name,
         dto.items,
         now,
+        null,
+        branchPricingConfig,
       );
       posWebhookItems = fefoResult.webhookItems;
 
@@ -568,7 +825,7 @@ export class OrdersService {
           },
         },
       });
-    });
+    }, ORDER_TRANSACTION_OPTIONS);
 
     if (
       createdOrder.paymentMethod === PaymentMethod.CASH ||
@@ -668,6 +925,8 @@ export class OrdersService {
       items?: Array<{
         quantity: number;
         unitPrice?: number;
+        originalUnitPrice?: number | null;
+        nearExpiryDiscountAmount?: number | null;
         [key: string]: any;
       }>;
     },
@@ -695,6 +954,15 @@ export class OrdersService {
       lineTotal: item.quantity * (item.unitPrice ?? 0),
     }));
     const subtotal = items.reduce((sum, it) => sum + it.lineTotal, 0);
+    const originalSubtotal = items.reduce(
+      (sum, it) =>
+        sum + it.quantity * (it.originalUnitPrice ?? it.unitPrice ?? 0),
+      0,
+    );
+    const nearExpiryDiscountTotal = items.reduce(
+      (sum, it) => sum + (it.nearExpiryDiscountAmount ?? 0),
+      0,
+    );
     const totalItems = items.reduce((sum, it) => sum + it.quantity, 0);
 
     return {
@@ -703,6 +971,8 @@ export class OrdersService {
       customerName,
       customerPhone,
       staffName,
+      originalSubtotal,
+      nearExpiryDiscountTotal,
       subtotal,
       totalItems,
       ...(order.items && { items }),
@@ -1421,7 +1691,7 @@ export class OrdersService {
           },
         },
       });
-    });
+    }, ORDER_TRANSACTION_OPTIONS);
 
     const updatedRecord = updatedOrder as typeof updatedOrder & {
       branch?: {

@@ -38,6 +38,10 @@ export class QueryProductDto {
   @IsOptional()
   lang?: string = 'vi';
 
+  @IsString()
+  @IsOptional()
+  branchId?: string;
+
   @IsInt()
   @Min(1)
   @IsOptional()

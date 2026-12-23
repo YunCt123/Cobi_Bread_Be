@@ -99,14 +99,17 @@ model Branch {
   longitude        Float?
   openHours        String           @map("open_hours")
   phone            String
-  mapEmbedUrl      String?          @map("map_embed_url")
-  isActive         Boolean          @default(true) @map("is_active")
-  users            User[]
-  inventoryBatches InventoryBatch[]
-  orders           Order[]
-  stockReports     StockReport[]
-  paymentConfig    BranchPaymentConfig?
-  createdAt        DateTime             @default(now()) @map("created_at")
+  mapEmbedUrl               String?                  @map("map_embed_url")
+  isActive                  Boolean                  @default(true) @map("is_active")
+  nearExpiryDiscountEnabled Boolean                  @default(false) @map("near_expiry_discount_enabled")
+  nearExpiryApplyB2b        Boolean                  @default(false) @map("near_expiry_apply_b2b")
+  users                     User[]
+  inventoryBatches          InventoryBatch[]
+  orders                    Order[]
+  stockReports              StockReport[]
+  paymentConfig             BranchPaymentConfig?
+  nearExpiryDiscountRules   NearExpiryDiscountRule[]
+  createdAt                 DateTime                 @default(now()) @map("created_at")
 
   @@index([region])
   @@map("branches")
@@ -132,8 +135,9 @@ model User {
   disposedBatches  InventoryBatch[] @relation("DisposedInventoryBatches")
   stockReports     StockReport[]    @relation("StaffStockReports")
   readStockReports StockReport[]    @relation("ReadStockReports")
-  updatedBranchPaymentConfigs BranchPaymentConfig[] @relation("UpdatedBranchPaymentConfigs")
-  confirmedOrders             Order[]               @relation("ConfirmedOrders")
+  updatedBranchPaymentConfigs BranchPaymentConfig[]    @relation("UpdatedBranchPaymentConfigs")
+  updatedNearExpiryRules      NearExpiryDiscountRule[] @relation("UpdatedNearExpiryRules")
+  confirmedOrders             Order[]                  @relation("ConfirmedOrders")
   createdAt        DateTime         @default(now()) @map("created_at")
   updatedAt        DateTime         @default(now()) @updatedAt @map("updated_at")
 
@@ -258,16 +262,20 @@ model Order {
 }
 
 model OrderItem {
-  id        String          @id @default(uuid())
-  orderId   String          @map("order_id")
-  order     Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  productId String          @map("product_id")
-  product   Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
-  batchId   String?         @map("batch_id")
-  batch     InventoryBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
-  quantity  Int
-  unitPrice Int             @map("unit_price")
-  createdAt DateTime        @default(now()) @map("created_at")
+  id                       String          @id @default(uuid())
+  orderId                  String          @map("order_id")
+  order                    Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId                String          @map("product_id")
+  product                  Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  batchId                  String?         @map("batch_id")
+  batch                    InventoryBatch? @relation(fields: [batchId], references: [id], onDelete: SetNull)
+  quantity                 Int
+  unitPrice                Int             @map("unit_price")
+  originalUnitPrice        Int?            @map("original_unit_price")
+  discountPercent          Int             @default(0) @map("discount_percent")
+  nearExpiryDiscountAmount Int             @default(0) @map("near_expiry_discount_amount")
+  discountReason           String?         @map("discount_reason")
+  createdAt                DateTime        @default(now()) @map("created_at")
 
   @@index([orderId])
   @@index([productId])
@@ -363,4 +371,21 @@ model BranchPaymentConfig {
 
   @@index([isEnabled])
   @@map("branch_payment_configs")
+}
+
+model NearExpiryDiscountRule {
+  id                String   @id @default(uuid())
+  branchId          String   @map("branch_id")
+  branch            Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  hoursBeforeExpiry Int      @map("hours_before_expiry")
+  discountPercent   Int      @map("discount_percent")
+  isActive          Boolean  @default(true) @map("is_active")
+  updatedById       String?  @map("updated_by_id")
+  updatedBy         User?    @relation("UpdatedNearExpiryRules", fields: [updatedById], references: [id], onDelete: SetNull)
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@unique([branchId, hoursBeforeExpiry])
+  @@index([branchId])
+  @@map("near_expiry_discount_rules")
 }

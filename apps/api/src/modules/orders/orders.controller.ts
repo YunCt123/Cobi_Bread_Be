@@ -19,6 +19,7 @@ import { PaymentMethod, Role } from '@prisma/client';
 import { OrdersService } from './orders.service.js';
 import { PaymentsService } from '../payments/payments.service.js';
 import { CreateOrderDto } from './dto/create-order.dto.js';
+import { QuoteOrderDto } from './dto/quote-order.dto.js';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto.js';
 import { QueryOrdersDto } from './dto/query-orders.dto.js';
 import { AssignOrderBranchDto } from './dto/assign-order-branch.dto.js';
@@ -36,6 +37,33 @@ export class OrdersController {
     private readonly paymentsService: PaymentsService,
     private readonly jwtService: JwtService,
   ) {}
+
+  @Post('quote')
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Tính lại giá giỏ hàng theo lô FEFO & giảm giá cận date tại chi nhánh (Public + Optional JWT nhận diện B2B)',
+  })
+  async quoteOrder(@Body() dto: QuoteOrderDto, @Req() req: Request) {
+    let userId: string | null = null;
+    const authHeader = req.headers.authorization;
+    if (
+      authHeader &&
+      typeof authHeader === 'string' &&
+      authHeader.startsWith('Bearer ')
+    ) {
+      const token = authHeader.substring(7);
+      try {
+        const decoded: any = await this.jwtService.verifyAsync(token);
+        userId = decoded?.sub ?? decoded?.userId ?? null;
+      } catch {
+        userId = null;
+      }
+    }
+
+    return this.ordersService.quoteOrder(dto, userId);
+  }
 
   @Post()
   @HttpCode(HttpStatus.CREATED)

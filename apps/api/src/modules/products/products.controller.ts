@@ -110,13 +110,15 @@ export class ProductsController {
   @Get(':slug')
   @ApiOperation({
     summary:
-      'Chi tiết sản phẩm theo slug (?lang=vi|en, ẩn quantity & giá sỉ đối với khách lẻ; hiện giá sỉ cho B2B)',
+      'Chi tiết sản phẩm theo slug (?lang=vi|en, ?branchId=... để tính giá lô cận date FEFO theo chi nhánh)',
   })
   @ApiQuery({ name: 'lang', required: false, enum: ['vi', 'en'] })
+  @ApiQuery({ name: 'branchId', required: false, type: String })
   async findBySlug(
     @Param('slug') slug: string,
     @Req() req: Request,
     @Query('lang') lang?: string,
+    @Query('branchId') branchId?: string,
   ) {
     const viewerRole = await this.getViewerRole(req);
     const includeQuantity =
@@ -126,6 +128,7 @@ export class ProductsController {
       lang,
       includeQuantity,
       viewerRole,
+      branchId,
     );
   }
 
