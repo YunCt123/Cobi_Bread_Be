@@ -2,18 +2,24 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import {
   BatchStatus,
   OrderStatus,
   PaymentMethod,
   PaymentStatus,
+  PayosUnmatchedStatus,
   Prisma,
   Role,
 } from '@prisma/client';
+import type { Webhook } from '@payos/node';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { N8nService } from '../n8n/n8n.service.js';
 import { RealtimeService } from '../realtime/realtime.service.js';
@@ -29,8 +35,23 @@ import {
   UpdateBranchPaymentConfigDto,
   UpsertBranchPaymentConfigDto,
 } from './dto/branch-payment-config.dto.js';
+import {
+  AssignPayosUnmatchedDto,
+  QueryPayosUnmatchedDto,
+} from './dto/payos.dto.js';
+import {
+  formatPayosDescription,
+  generatePayosOrderCode,
+  getPayosFrontendReturnUrls,
+  parsePayosTransactionDateTime,
+  PayosService,
+} from './payos.service.js';
 import { VietQrService } from './vietqr.service.js';
 import { parseVnpayPayDate, VnpayService } from './vnpay.service.js';
+
+const PAYOS_RATE_LIMIT_WINDOW_MS = 60_000;
+const PAYOS_IP_RATE_LIMIT_MAX = 15;
+const PAYOS_ORDER_RATE_LIMIT_MAX = 6;
 
 /**
  * Chính sách hết hạn đơn QR ngân hàng chờ chuyển khoản (Mục 4):
@@ -61,6 +82,7 @@ export interface MarkOrderPaidParams {
   paymentReference?: string | null;
   paidAt?: Date;
   source: 'MANUAL_ADMIN' | 'VNPAY_IPN' | 'BANK_WEBHOOK';
+  deferNotifications?: boolean;
 }
 
 function readQueryString(
@@ -77,6 +99,8 @@ function readQueryString(
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
+  private readonly ipCreateLinkBuckets = new Map<string, number[]>();
+  private readonly orderCreateLinkBuckets = new Map<string, number[]>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -84,7 +108,64 @@ export class PaymentsService {
     private readonly vietQrService: VietQrService,
     private readonly realtimeService: RealtimeService,
     private readonly n8nService: N8nService,
+    @Optional() private readonly payosService?: PayosService,
   ) {}
+
+  private checkCreateLinkRateLimit(clientIp: string, orderId: string): void {
+    const now = Date.now();
+    const ipRetry = this.consumeRateLimitBucket(
+      this.ipCreateLinkBuckets,
+      clientIp || 'unknown',
+      PAYOS_IP_RATE_LIMIT_MAX,
+      now,
+    );
+    if (ipRetry !== null) {
+      throw new HttpException(
+        `Bạn thao tác quá nhanh. Vui lòng thử lại sau ${ipRetry} giây.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const orderRetry = this.consumeRateLimitBucket(
+      this.orderCreateLinkBuckets,
+      orderId,
+      PAYOS_ORDER_RATE_LIMIT_MAX,
+      now,
+    );
+    if (orderRetry !== null) {
+      throw new HttpException(
+        `Đơn hàng này đang được yêu cầu tạo link quá nhanh. Vui lòng thử lại sau ${orderRetry} giây.`,
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+  }
+
+  private consumeRateLimitBucket(
+    map: Map<string, number[]>,
+    key: string,
+    limit: number,
+    now: number,
+  ): number | null {
+    const cutoff = now - PAYOS_RATE_LIMIT_WINDOW_MS;
+    const timestamps = (map.get(key) ?? []).filter((ts) => ts > cutoff);
+    if (timestamps.length >= limit) {
+      map.set(key, timestamps);
+      return Math.max(
+        1,
+        Math.ceil((timestamps[0] + PAYOS_RATE_LIMIT_WINDOW_MS - now) / 1000),
+      );
+    }
+    timestamps.push(now);
+    map.set(key, timestamps);
+    if (map.size > 2000) {
+      for (const [k, list] of map.entries()) {
+        if (list.every((ts) => ts <= cutoff)) {
+          map.delete(k);
+        }
+      }
+    }
+    return null;
+  }
 
   listSupportedBanks() {
     return this.vietQrService.listSupportedBanks();
@@ -727,73 +808,97 @@ export class PaymentsService {
       action: 'payment_confirmed',
     });
 
-    const breakdown = resolveOrderBreakdown(updated);
-
-    // Đơn chuyển khoản / VietQR chuyển UNPAID -> PAID lần đầu -> gửi thông báo order-created (Telegram + Gmail) đúng 1 lần
-    if (
-      updated.paymentMethod === PaymentMethod.BANK_TRANSFER ||
-      updated.paymentMethod === PaymentMethod.VIETQR
-    ) {
-      const stockMap = new Map<string, number>();
-      const itemProductIds = Array.from(
-        new Set((updated.items ?? []).map((it) => it.productId)),
-      );
-      if (updated.branchId && itemProductIds.length > 0) {
-        const batches = await this.prisma.inventoryBatch.findMany({
-          where: {
-            branchId: updated.branchId,
-            productId: { in: itemProductIds },
-            status: BatchStatus.AVAILABLE,
-            quantity: { gt: 0 },
-            expiresAt: { gt: new Date() },
-          },
-          select: { productId: true, quantity: true },
-        });
-        for (const batch of batches) {
-          stockMap.set(
-            batch.productId,
-            (stockMap.get(batch.productId) ?? 0) + batch.quantity,
-          );
-        }
-      }
-
-      const webhookItems = buildWebhookItemsFromOrderItems(
-        updated.items ?? [],
-        stockMap,
-      );
-
-      await this.n8nService.emit(
-        'order-created',
-        buildOrderCreatedWebhookPayload({
-          order: updated,
-          items: webhookItems,
-          subtotal: breakdown.subtotal,
-          discountAmount: breakdown.discountAmount,
-          shippingFee: breakdown.shippingFee,
-        }),
-      );
+    if (typeof (this.realtimeService as any).emitPaymentStatus === 'function') {
+      this.realtimeService.emitPaymentStatus({
+        orderId: updated.id,
+        status: 'PAID',
+        paymentMethod: updated.paymentMethod,
+        branchId: updated.branchId,
+        userId: updated.userId ?? null,
+      });
     }
 
-    await this.n8nService.emit('order-status', {
-      event: 'order-status',
-      orderId: updated.id,
-      orderCode: updated.orderCode,
-      previousStatus: existing.status,
-      status: updated.status,
-      paymentStatus: updated.paymentStatus,
-      paymentReference: updated.paymentReference,
-      confirmedById: (updated as any).confirmedById ?? null,
-      paidAt: updated.paidAt,
-      subtotal: breakdown.subtotal,
-      discountAmount: breakdown.discountAmount,
-      shippingFee: breakdown.shippingFee,
-      totalAmount: updated.totalAmount,
-      customerEmail: updated.customerEmail ?? null,
-      shippingAddress: updated.shippingAddress,
-      customer: updated.user ?? null,
-      branch: updated.branch ?? null,
-      updatedAt: updated.updatedAt,
-    });
+    const breakdown = resolveOrderBreakdown(updated);
+
+    const dispatchNotifications = async () => {
+      // Đơn chuyển khoản / VietQR / PAYOS chuyển UNPAID -> PAID lần đầu -> gửi order-created đúng 1 lần
+      if (
+        updated.paymentMethod === PaymentMethod.BANK_TRANSFER ||
+        updated.paymentMethod === PaymentMethod.VIETQR ||
+        updated.paymentMethod === PaymentMethod.PAYOS
+      ) {
+        const stockMap = new Map<string, number>();
+        const itemProductIds = Array.from(
+          new Set((updated.items ?? []).map((it) => it.productId)),
+        );
+        if (updated.branchId && itemProductIds.length > 0) {
+          const batches = await this.prisma.inventoryBatch.findMany({
+            where: {
+              branchId: updated.branchId,
+              productId: { in: itemProductIds },
+              status: BatchStatus.AVAILABLE,
+              quantity: { gt: 0 },
+              expiresAt: { gt: new Date() },
+            },
+            select: { productId: true, quantity: true },
+          });
+          for (const batch of batches) {
+            stockMap.set(
+              batch.productId,
+              (stockMap.get(batch.productId) ?? 0) + batch.quantity,
+            );
+          }
+        }
+
+        const webhookItems = buildWebhookItemsFromOrderItems(
+          updated.items ?? [],
+          stockMap,
+        );
+
+        await this.n8nService.emit(
+          'order-created',
+          buildOrderCreatedWebhookPayload({
+            order: updated,
+            items: webhookItems,
+            subtotal: breakdown.subtotal,
+            discountAmount: breakdown.discountAmount,
+            shippingFee: breakdown.shippingFee,
+          }),
+        );
+      }
+
+      await this.n8nService.emit('order-status', {
+        event: 'order-status',
+        orderId: updated.id,
+        orderCode: updated.orderCode,
+        previousStatus: existing.status,
+        status: updated.status,
+        paymentStatus: updated.paymentStatus,
+        paymentReference: updated.paymentReference,
+        confirmedById: (updated as any).confirmedById ?? null,
+        paidAt: updated.paidAt,
+        subtotal: breakdown.subtotal,
+        discountAmount: breakdown.discountAmount,
+        shippingFee: breakdown.shippingFee,
+        totalAmount: updated.totalAmount,
+        customerEmail: updated.customerEmail ?? null,
+        shippingAddress: updated.shippingAddress,
+        customer: updated.user ?? null,
+        branch: updated.branch ?? null,
+        updatedAt: updated.updatedAt,
+      });
+    };
+
+    if (params.deferNotifications) {
+      void dispatchNotifications().catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Async notification failed for order ${updated.orderCode}: ${message}`,
+        );
+      });
+    } else {
+      await dispatchNotifications();
+    }
 
     return {
       transitioned: true,
@@ -849,10 +954,11 @@ export class PaymentsService {
 
     if (
       order.paymentMethod !== PaymentMethod.VIETQR &&
-      order.paymentMethod !== PaymentMethod.BANK_TRANSFER
+      order.paymentMethod !== PaymentMethod.BANK_TRANSFER &&
+      order.paymentMethod !== PaymentMethod.PAYOS
     ) {
       throw new BadRequestException(
-        `Chỉ hỗ trợ xác nhận chuyển khoản cho đơn VIETQR hoặc BANK_TRANSFER (đơn hiện tại: ${order.paymentMethod})`,
+        `Chỉ hỗ trợ xác nhận chuyển khoản cho đơn VIETQR, PAYOS hoặc BANK_TRANSFER (đơn hiện tại: ${order.paymentMethod})`,
       );
     }
 
@@ -910,7 +1016,8 @@ export class PaymentsService {
 
     if (
       !order ||
-      order.paymentMethod !== PaymentMethod.VIETQR ||
+      (order.paymentMethod !== PaymentMethod.VIETQR &&
+        order.paymentMethod !== PaymentMethod.PAYOS) ||
       order.paymentStatus !== PaymentStatus.UNPAID ||
       order.status !== OrderStatus.PENDING ||
       !order.paymentExpiresAt ||
@@ -1002,6 +1109,16 @@ export class PaymentsService {
       action: 'payment_expired_cancelled',
     });
 
+    if (typeof (this.realtimeService as any).emitPaymentStatus === 'function') {
+      this.realtimeService.emitPaymentStatus({
+        orderId: order.id,
+        status: 'EXPIRED',
+        paymentMethod: order.paymentMethod,
+        branchId: order.branchId,
+        userId: order.userId ?? null,
+      });
+    }
+
     if (order.branchId && txResult.restoredProductIds.length > 0) {
       this.realtimeService.emitInventoryUpdated({
         branchId: order.branchId,
@@ -1025,7 +1142,7 @@ export class PaymentsService {
   async expireOverdueQrOrders(now: Date = new Date()) {
     const overdueOrders = await this.prisma.order.findMany({
       where: {
-        paymentMethod: PaymentMethod.VIETQR,
+        paymentMethod: { in: [PaymentMethod.VIETQR, PaymentMethod.PAYOS] },
         paymentStatus: PaymentStatus.UNPAID,
         status: OrderStatus.PENDING,
         paymentExpiresAt: {
@@ -1078,7 +1195,13 @@ export class PaymentsService {
     }
 
     const where: Prisma.OrderWhereInput = {
-      paymentMethod: { in: [PaymentMethod.VIETQR, PaymentMethod.BANK_TRANSFER] },
+      paymentMethod: {
+        in: [
+          PaymentMethod.VIETQR,
+          PaymentMethod.PAYOS,
+          PaymentMethod.BANK_TRANSFER,
+        ],
+      },
       paymentStatus: PaymentStatus.UNPAID,
       status: { not: OrderStatus.CANCELLED },
     };
@@ -1258,7 +1381,8 @@ export class PaymentsService {
 
     const now = new Date();
     if (
-      initial.paymentMethod === PaymentMethod.VIETQR &&
+      (initial.paymentMethod === PaymentMethod.VIETQR ||
+        initial.paymentMethod === PaymentMethod.PAYOS) &&
       initial.paymentStatus === PaymentStatus.UNPAID &&
       initial.status === OrderStatus.PENDING &&
       initial.paymentExpiresAt &&
@@ -1366,7 +1490,8 @@ export class PaymentsService {
 
     const now = new Date();
     if (
-      found.paymentMethod === PaymentMethod.VIETQR &&
+      (found.paymentMethod === PaymentMethod.VIETQR ||
+        found.paymentMethod === PaymentMethod.PAYOS) &&
       found.paymentStatus === PaymentStatus.UNPAID &&
       found.status === OrderStatus.PENDING &&
       found.paymentExpiresAt &&
@@ -1557,6 +1682,510 @@ export class PaymentsService {
       amount: parsedAmount,
       orderCode,
       order,
+    };
+  }
+
+  private assertPayosConfigured(): PayosService {
+    if (!this.payosService || !this.payosService.isConfigured()) {
+      throw new ServiceUnavailableException({
+        code: 'payos_not_configured',
+        message: 'payOS chưa được cấu hình biến môi trường trên máy chủ',
+      });
+    }
+    return this.payosService;
+  }
+
+  private async recordUnmatchedPayment(params: {
+    reference: string;
+    paymentLinkId?: string | null;
+    orderCode?: bigint | number | null;
+    amount: number;
+    currency?: string | null;
+    description?: string | null;
+    accountNumber?: string | null;
+    transactionDateTime?: string | null;
+    reason: string;
+    rawPayload: Record<string, unknown>;
+  }) {
+    const reference = params.reference?.trim();
+    if (!reference) {
+      return null;
+    }
+
+    const orderCodeBigInt =
+      params.orderCode !== undefined && params.orderCode !== null
+        ? BigInt(params.orderCode)
+        : null;
+
+    return this.prisma.payosUnmatchedPayment.upsert({
+      where: { reference },
+      create: {
+        reference,
+        paymentLinkId: params.paymentLinkId ?? null,
+        orderCode: orderCodeBigInt,
+        amount: Math.round(params.amount),
+        currency: params.currency ?? 'VND',
+        description: params.description ?? null,
+        accountNumber: params.accountNumber ?? null,
+        transactionDateTime: params.transactionDateTime ?? null,
+        reason: params.reason,
+        status: PayosUnmatchedStatus.UNMATCHED,
+        rawPayload: params.rawPayload as Prisma.InputJsonValue,
+      },
+      update: {},
+    });
+  }
+
+  /**
+   * Tạo hoặc tái sử dụng link thanh toán payOS cho đơn PAYOS chưa PAID.
+   * - Số tiền luôn lấy từ `order.totalAmount` trong DB.
+   * - Nếu đã có `payosOrderCode` + `payosCheckoutUrl` và trạng thái phía payOS còn PENDING -> trả link cũ.
+   * - Lưu `payosOrderCode` vào Order trước khi gọi payOS để tránh race condition / mất mapping.
+   */
+  async createPayosPaymentLink(
+    orderId: string,
+    actorUserId: string | null,
+    clientIp: string,
+  ) {
+    const payos = this.assertPayosConfigured();
+    this.checkCreateLinkRateLimit(clientIp, orderId);
+
+    const order = await this.prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        orderCode: true,
+        userId: true,
+        branchId: true,
+        status: true,
+        paymentMethod: true,
+        paymentStatus: true,
+        totalAmount: true,
+        paymentExpiresAt: true,
+        payosOrderCode: true,
+        payosPaymentLinkId: true,
+        payosCheckoutUrl: true,
+        payosQrCode: true,
+      },
+    });
+
+    if (!order) {
+      throw new NotFoundException(`Không tìm thấy đơn hàng với ID: ${orderId}`);
+    }
+
+    if (order.paymentMethod !== PaymentMethod.PAYOS) {
+      throw new BadRequestException(
+        `Đơn hàng ${order.orderCode} không sử dụng phương thức PAYOS (hiện tại: ${order.paymentMethod})`,
+      );
+    }
+
+    const now = new Date();
+    if (
+      order.paymentStatus === PaymentStatus.UNPAID &&
+      order.status === OrderStatus.PENDING &&
+      order.paymentExpiresAt &&
+      order.paymentExpiresAt <= now
+    ) {
+      await this.expireSingleOrderIfOverdue(order.id, now);
+      throw new BadRequestException(
+        `Đơn hàng ${order.orderCode} đã hết hạn thanh toán và đã được hủy`,
+      );
+    }
+
+    if (order.paymentStatus === PaymentStatus.PAID) {
+      throw new BadRequestException(
+        `Đơn hàng ${order.orderCode} đã được thanh toán`,
+      );
+    }
+
+    if (order.status === OrderStatus.CANCELLED) {
+      throw new BadRequestException(
+        `Đơn hàng ${order.orderCode} đã bị hủy, không thể tạo link thanh toán`,
+      );
+    }
+
+    const description = formatPayosDescription(order.orderCode);
+
+    // Nếu đã có link cũ -> kiểm tra còn PENDING trên payOS thì tái dùng
+    if (order.payosOrderCode && order.payosCheckoutUrl) {
+      const existingOrderCodeNum = Number(order.payosOrderCode);
+      try {
+        const existingLink = await payos.getPaymentLink(existingOrderCodeNum);
+        if (existingLink.status === 'PENDING') {
+          return {
+            orderId: order.id,
+            orderCode: existingOrderCodeNum,
+            amount: order.totalAmount,
+            checkoutUrl: order.payosCheckoutUrl,
+            qrCode: order.payosQrCode ?? null,
+            accountNumber: null,
+            accountName: null,
+            description,
+            expiresAt: order.paymentExpiresAt
+              ? order.paymentExpiresAt.toISOString()
+              : null,
+          };
+        }
+        if (existingLink.status === 'PAID') {
+          throw new BadRequestException(
+            `Đơn hàng ${order.orderCode} đã được thanh toán trên payOS`,
+          );
+        }
+      } catch (error: unknown) {
+        if (error instanceof BadRequestException) {
+          throw error;
+        }
+        const msg = error instanceof Error ? error.message : String(error);
+        this.logger.warn(
+          `Không thể kiểm tra link payOS cũ cho đơn ${order.orderCode} (sẽ tạo link mới): ${msg}`,
+        );
+      }
+    }
+
+    const newPayosOrderCode = generatePayosOrderCode();
+    // Lưu orderCode vào Order trước khi gọi payOS để không bao giờ mất mapping nếu callback về nhanh
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: {
+        payosOrderCode: BigInt(newPayosOrderCode),
+      },
+    });
+
+    const { returnUrl, cancelUrl } = getPayosFrontendReturnUrls(order.id);
+    const expiredAtUnix = order.paymentExpiresAt
+      ? Math.floor(order.paymentExpiresAt.getTime() / 1000)
+      : undefined;
+
+    const created = await payos.createPaymentLink({
+      orderCode: newPayosOrderCode,
+      amount: order.totalAmount,
+      description,
+      returnUrl,
+      cancelUrl,
+      ...(expiredAtUnix && expiredAtUnix > Math.floor(Date.now() / 1000)
+        ? { expiredAt: expiredAtUnix }
+        : {}),
+    });
+
+    await this.prisma.order.update({
+      where: { id: order.id },
+      data: {
+        payosPaymentLinkId: created.paymentLinkId ?? null,
+        payosCheckoutUrl: created.checkoutUrl ?? null,
+        payosQrCode: created.qrCode ?? null,
+      },
+    });
+
+    void actorUserId;
+    return {
+      orderId: order.id,
+      orderCode: newPayosOrderCode,
+      amount: order.totalAmount,
+      checkoutUrl: created.checkoutUrl ?? null,
+      qrCode: created.qrCode ?? null,
+      accountNumber: created.accountNumber ?? null,
+      accountName: created.accountName ?? null,
+      description: created.description ?? description,
+      expiresAt: created.expiredAt
+        ? new Date(created.expiredAt * 1000).toISOString()
+        : order.paymentExpiresAt
+          ? order.paymentExpiresAt.toISOString()
+          : null,
+    };
+  }
+
+  /**
+   * Webhook payOS:
+   * - Thiếu env -> 503
+   * - Sai chữ ký -> 400 (không đổi trạng thái đơn nào)
+   * - `code !== '00'` -> 200 (ack)
+   * - Trùng reference / đã PAID -> 200 (không lặp thông báo)
+   * - Lệch tiền / không thấy đơn / đơn đã hủy hoặc hết hạn -> ghi unmatched (idempotent theo reference), trả 200
+   * - Khớp đúng -> gọi lại markOrderPaidOnce với deferNotifications=true để trả 200 nhanh
+   */
+  async handlePayosWebhook(body: Record<string, unknown>) {
+    const payos = this.assertPayosConfigured();
+
+    let verified;
+    try {
+      verified = await payos.verifyWebhook(body as unknown as Webhook);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.warn(`payOS webhook signature invalid: ${message}`);
+      throw new BadRequestException({
+        code: 'invalid_payos_signature',
+        message: 'Chữ ký webhook payOS không hợp lệ',
+      });
+    }
+
+    if (verified.code !== '00') {
+      return {
+        success: true,
+        ignored: true,
+        reason: 'non_success_code',
+      };
+    }
+
+    const verifiedOrderCode = BigInt(verified.orderCode);
+    const verifiedAmount = Math.round(Number(verified.amount));
+    const reference = String(verified.reference ?? '').trim();
+
+    const order = await this.prisma.order.findUnique({
+      where: { payosOrderCode: verifiedOrderCode },
+      select: {
+        id: true,
+        orderCode: true,
+        status: true,
+        paymentMethod: true,
+        paymentStatus: true,
+        paymentReference: true,
+        totalAmount: true,
+        paymentExpiresAt: true,
+      },
+    });
+
+    if (!order) {
+      await this.recordUnmatchedPayment({
+        reference,
+        paymentLinkId: verified.paymentLinkId,
+        orderCode: verifiedOrderCode,
+        amount: verifiedAmount,
+        currency: verified.currency,
+        description: verified.description,
+        accountNumber: verified.accountNumber,
+        transactionDateTime: verified.transactionDateTime,
+        reason: 'ORDER_NOT_FOUND',
+        rawPayload: verified as unknown as Record<string, unknown>,
+      });
+      return {
+        success: true,
+        unmatched: true,
+        reason: 'ORDER_NOT_FOUND',
+      };
+    }
+
+    if (order.paymentStatus === PaymentStatus.PAID) {
+      return {
+        success: true,
+        alreadyPaid: true,
+        orderId: order.id,
+      };
+    }
+
+    if (order.status === OrderStatus.CANCELLED) {
+      await this.recordUnmatchedPayment({
+        reference,
+        paymentLinkId: verified.paymentLinkId,
+        orderCode: verifiedOrderCode,
+        amount: verifiedAmount,
+        currency: verified.currency,
+        description: verified.description,
+        accountNumber: verified.accountNumber,
+        transactionDateTime: verified.transactionDateTime,
+        reason: 'ORDER_CANCELLED',
+        rawPayload: verified as unknown as Record<string, unknown>,
+      });
+      return {
+        success: true,
+        unmatched: true,
+        reason: 'ORDER_CANCELLED',
+      };
+    }
+
+    const now = new Date();
+    if (order.paymentExpiresAt && order.paymentExpiresAt <= now) {
+      await this.recordUnmatchedPayment({
+        reference,
+        paymentLinkId: verified.paymentLinkId,
+        orderCode: verifiedOrderCode,
+        amount: verifiedAmount,
+        currency: verified.currency,
+        description: verified.description,
+        accountNumber: verified.accountNumber,
+        transactionDateTime: verified.transactionDateTime,
+        reason: 'ORDER_EXPIRED',
+        rawPayload: verified as unknown as Record<string, unknown>,
+      });
+      return {
+        success: true,
+        unmatched: true,
+        reason: 'ORDER_EXPIRED',
+      };
+    }
+
+    if (verifiedAmount !== order.totalAmount) {
+      const reason =
+        verifiedAmount < order.totalAmount
+          ? 'AMOUNT_UNDERPAID'
+          : 'AMOUNT_OVERPAID';
+      await this.recordUnmatchedPayment({
+        reference,
+        paymentLinkId: verified.paymentLinkId,
+        orderCode: verifiedOrderCode,
+        amount: verifiedAmount,
+        currency: verified.currency,
+        description: verified.description,
+        accountNumber: verified.accountNumber,
+        transactionDateTime: verified.transactionDateTime,
+        reason,
+        rawPayload: verified as unknown as Record<string, unknown>,
+      });
+      return {
+        success: true,
+        unmatched: true,
+        reason,
+      };
+    }
+
+    const result = await this.markOrderPaidOnce({
+      orderId: order.id,
+      paymentReference: reference || undefined,
+      paidAt: parsePayosTransactionDateTime(verified.transactionDateTime),
+      source: 'BANK_WEBHOOK',
+      deferNotifications: true,
+    });
+
+    return {
+      success: true,
+      orderId: order.id,
+      transitioned: result.transitioned,
+      alreadyPaid: result.alreadyPaid,
+    };
+  }
+
+  async listPayosUnmatched(query: QueryPayosUnmatchedDto) {
+    const page = Math.max(1, query.page ?? 1);
+    const limit = Math.min(100, Math.max(1, query.limit ?? 20));
+    const skip = (page - 1) * limit;
+
+    const where: Prisma.PayosUnmatchedPaymentWhereInput = query.status
+      ? { status: query.status }
+      : {};
+
+    const search = query.search?.trim();
+    if (search) {
+      where.OR = [
+        { reference: { contains: search, mode: 'insensitive' } },
+        { paymentLinkId: { contains: search, mode: 'insensitive' } },
+        { description: { contains: search, mode: 'insensitive' } },
+      ];
+    }
+
+    const [total, rows, statusGroups] = await Promise.all([
+      this.prisma.payosUnmatchedPayment.count({ where }),
+      this.prisma.payosUnmatchedPayment.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          assignedOrder: {
+            select: {
+              id: true,
+              orderCode: true,
+              status: true,
+              paymentStatus: true,
+              totalAmount: true,
+            },
+          },
+          resolvedBy: {
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
+          },
+        },
+      }),
+      this.prisma.payosUnmatchedPayment.groupBy({
+        by: ['status'],
+        _count: { _all: true },
+      }),
+    ]);
+
+    const countOf = (st: PayosUnmatchedStatus) =>
+      statusGroups.find((g) => g.status === st)?._count._all ?? 0;
+
+    return {
+      data: rows.map((row) => ({
+        ...row,
+        orderCode:
+          row.orderCode !== null && row.orderCode !== undefined
+            ? Number(row.orderCode)
+            : null,
+      })),
+      meta: {
+        total,
+        page,
+        limit,
+        totalPages: Math.ceil(total / limit),
+        statusCounts: {
+          ALL: statusGroups.reduce((sum, g) => sum + g._count._all, 0),
+          UNMATCHED: countOf(PayosUnmatchedStatus.UNMATCHED),
+          ASSIGNED: countOf(PayosUnmatchedStatus.ASSIGNED),
+          IGNORED: countOf(PayosUnmatchedStatus.IGNORED),
+        },
+      },
+    };
+  }
+
+  async assignPayosUnmatched(
+    unmatchedId: string,
+    dto: AssignPayosUnmatchedDto,
+    adminUserId: string,
+  ) {
+    const unmatched = await this.prisma.payosUnmatchedPayment.findUnique({
+      where: { id: unmatchedId },
+    });
+
+    if (!unmatched) {
+      throw new NotFoundException(
+        `Không tìm thấy bản ghi đối soát payOS với ID: ${unmatchedId}`,
+      );
+    }
+
+    if (unmatched.status !== PayosUnmatchedStatus.UNMATCHED) {
+      throw new BadRequestException(
+        `Giao dịch đối soát này đã được xử lý trước đó (trạng thái: ${unmatched.status})`,
+      );
+    }
+
+    const paidResult = await this.markOrderPaidOnce({
+      orderId: dto.orderId,
+      confirmedById: adminUserId,
+      paymentReference: unmatched.reference,
+      paidAt: parsePayosTransactionDateTime(unmatched.transactionDateTime),
+      source: 'MANUAL_ADMIN',
+    });
+
+    const updatedUnmatched = await this.prisma.payosUnmatchedPayment.update({
+      where: { id: unmatched.id },
+      data: {
+        status: PayosUnmatchedStatus.ASSIGNED,
+        assignedOrderId: paidResult.order.id,
+        resolvedById: adminUserId,
+        resolvedAt: new Date(),
+      },
+    });
+
+    return {
+      unmatched: {
+        ...updatedUnmatched,
+        orderCode:
+          updatedUnmatched.orderCode !== null &&
+          updatedUnmatched.orderCode !== undefined
+            ? Number(updatedUnmatched.orderCode)
+            : null,
+      },
+      order: {
+        orderId: paidResult.order.id,
+        orderCode: paidResult.order.orderCode,
+        status: paidResult.order.status,
+        paymentStatus: paidResult.order.paymentStatus,
+        paymentReference: paidResult.order.paymentReference,
+        transitioned: paidResult.transitioned,
+        alreadyPaid: paidResult.alreadyPaid,
+      },
     };
   }
 }

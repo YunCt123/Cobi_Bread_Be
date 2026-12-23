@@ -78,7 +78,7 @@ export class RealtimeService {
     userId: string | null;
     action?: string;
   }): void {
-    const rooms = ['admin'];
+    const rooms = ['admin', `order:${payload.orderId}`];
     if (payload.branchId) {
       rooms.push(`branch:${payload.branchId}`);
     }
@@ -86,6 +86,27 @@ export class RealtimeService {
       rooms.push(`user:${payload.userId}`);
     }
     this.emitToRooms(rooms, 'order:updated', payload);
+  }
+
+  emitPaymentStatus(payload: {
+    orderId: string;
+    status: 'PAID' | 'UNPAID' | 'EXPIRED' | 'CANCELLED';
+    paymentMethod: string;
+    branchId?: string | null;
+    userId?: string | null;
+  }): void {
+    const rooms = ['admin', `order:${payload.orderId}`];
+    if (payload.branchId) {
+      rooms.push(`branch:${payload.branchId}`);
+    }
+    if (payload.userId) {
+      rooms.push(`user:${payload.userId}`);
+    }
+    this.emitToRooms(rooms, 'payment:status', {
+      orderId: payload.orderId,
+      status: payload.status,
+      paymentMethod: payload.paymentMethod,
+    });
   }
 
   emitProductUpdated(payload: { productId: string; action: CrudAction }): void {

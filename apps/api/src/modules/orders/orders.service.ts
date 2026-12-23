@@ -576,9 +576,10 @@ export class OrdersService {
       // endpoint payment webhook sẽ đối chiếu orderCode và chuyển paymentStatus -> PAID.
       const paymentStatus = PaymentStatus.UNPAID;
 
-      // Chính sách hết hạn đơn QR: 2h nếu có bánh tươi, 24h nếu chỉ đông lạnh/khô
+      // Chính sách hết hạn đơn QR / PAYOS: 2h nếu có bánh tươi, 24h nếu chỉ đông lạnh/khô
       const paymentExpiresAt =
-        dto.paymentMethod === PaymentMethod.VIETQR
+        dto.paymentMethod === PaymentMethod.VIETQR ||
+        dto.paymentMethod === PaymentMethod.PAYOS
           ? calculateQrPaymentExpiresAt(
               fefoResult.webhookItems.some(
                 (it) => it.storageType === StorageType.FRESH,
@@ -645,10 +646,11 @@ export class OrdersService {
     }, ORDER_TRANSACTION_OPTIONS);
 
     // Chỉ bắn webhook order-created ngay khi tạo đối với đơn COD / CASH.
-    // Đơn BANK_TRANSFER / VIETQR chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
+    // Đơn BANK_TRANSFER / VIETQR / PAYOS chỉ bắn 1 lần khi paymentStatus chuyển UNPAID -> PAID.
     if (
       createdOrder.paymentMethod !== PaymentMethod.BANK_TRANSFER &&
-      createdOrder.paymentMethod !== PaymentMethod.VIETQR
+      createdOrder.paymentMethod !== PaymentMethod.VIETQR &&
+      createdOrder.paymentMethod !== PaymentMethod.PAYOS
     ) {
       await this.n8nService.emit(
         'order-created',
@@ -1481,7 +1483,8 @@ export class OrdersService {
     const isManualBankTransferPaidConfirm =
       (userRole === Role.ADMIN || userRole === Role.BRANCH_MANAGER) &&
       (order.paymentMethod === PaymentMethod.BANK_TRANSFER ||
-        order.paymentMethod === PaymentMethod.VIETQR) &&
+        order.paymentMethod === PaymentMethod.VIETQR ||
+        order.paymentMethod === PaymentMethod.PAYOS) &&
       order.status !== OrderStatus.CANCELLED &&
       (dto.status === OrderStatus.PAID ||
         dto.paymentStatus === PaymentStatus.PAID);
@@ -1712,7 +1715,8 @@ export class OrdersService {
 
     const isCancellingUnpaidBankTransfer =
       (updatedOrder.paymentMethod === PaymentMethod.BANK_TRANSFER ||
-        updatedOrder.paymentMethod === PaymentMethod.VIETQR) &&
+        updatedOrder.paymentMethod === PaymentMethod.VIETQR ||
+        updatedOrder.paymentMethod === PaymentMethod.PAYOS) &&
       order.paymentStatus === PaymentStatus.UNPAID &&
       updatedOrder.status === OrderStatus.CANCELLED;
 
@@ -1927,7 +1931,8 @@ export class OrdersService {
 
     const now = new Date();
     const isExpiredVietQr =
-      order.paymentMethod === PaymentMethod.VIETQR &&
+      (order.paymentMethod === PaymentMethod.VIETQR ||
+        order.paymentMethod === PaymentMethod.PAYOS) &&
       (!order.paymentExpiresAt ||
         new Date(order.paymentExpiresAt).getTime() <= now.getTime());
 
@@ -1943,7 +1948,9 @@ export class OrdersService {
       : order.paymentStatus;
 
     const nextPaymentExpiresAt =
-      order.paymentMethod === PaymentMethod.VIETQR && shouldResetPaymentToUnpaid
+      (order.paymentMethod === PaymentMethod.VIETQR ||
+        order.paymentMethod === PaymentMethod.PAYOS) &&
+      shouldResetPaymentToUnpaid
         ? calculateQrPaymentExpiresAt(hasFreshItems, now)
         : order.paymentExpiresAt;
 
@@ -2264,7 +2271,9 @@ export class OrdersService {
       const orderCode = `${isPosOrigin ? 'POS' : 'CB'}-${dateStr}-${randomSuffix}`;
 
       const paymentExpiresAt =
-        !isPosOrigin && paymentMethod === PaymentMethod.VIETQR
+        !isPosOrigin &&
+        (paymentMethod === PaymentMethod.VIETQR ||
+          paymentMethod === PaymentMethod.PAYOS)
           ? calculateQrPaymentExpiresAt(
               fefoResult.webhookItems.some(
                 (it) => it.storageType === StorageType.FRESH,

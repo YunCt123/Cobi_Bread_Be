@@ -35,7 +35,14 @@ enum PaymentMethod {
   COD
   BANK_TRANSFER
   VIETQR
+  PAYOS
   CASH
+}
+
+enum PayosUnmatchedStatus {
+  UNMATCHED
+  ASSIGNED
+  IGNORED
 }
 
 enum BatchStatus {
@@ -137,6 +144,7 @@ model User {
   readStockReports StockReport[]    @relation("ReadStockReports")
   updatedBranchPaymentConfigs BranchPaymentConfig[]    @relation("UpdatedBranchPaymentConfigs")
   updatedNearExpiryRules      NearExpiryDiscountRule[] @relation("UpdatedNearExpiryRules")
+  resolvedPayosUnmatched      PayosUnmatchedPayment[]  @relation("ResolvedPayosUnmatchedPayments")
   confirmedOrders             Order[]                  @relation("ConfirmedOrders")
   createdAt        DateTime         @default(now()) @map("created_at")
   updatedAt        DateTime         @default(now()) @updatedAt @map("updated_at")
@@ -241,8 +249,12 @@ model Order {
   paymentStatus    PaymentStatus @default(UNPAID) @map("payment_status")
   paidAt           DateTime?     @map("paid_at")
   paymentExpiresAt DateTime?     @map("payment_expires_at")
-  paymentReference String?       @unique @map("payment_reference")
-  confirmedById    String?       @map("confirmed_by_id")
+  paymentReference     String?       @unique @map("payment_reference")
+  payosOrderCode       BigInt?       @unique @map("payos_order_code")
+  payosPaymentLinkId   String?       @map("payos_payment_link_id")
+  payosCheckoutUrl     String?       @map("payos_checkout_url")
+  payosQrCode          String?       @map("payos_qr_code") @db.Text
+  confirmedById        String?       @map("confirmed_by_id")
   confirmedBy      User?         @relation("ConfirmedOrders", fields: [confirmedById], references: [id], onDelete: SetNull)
   deliveryType     DeliveryType  @map("delivery_type")
   customerEmail   String?       @map("customer_email")
@@ -250,9 +262,10 @@ model Order {
   shippingFee     Int           @default(0) @map("shipping_fee")
   totalAmount     Int           @map("total_amount")
   shippingAddress Json          @map("shipping_address")
-  note            String?       @db.Text
-  items           OrderItem[]
-  createdAt       DateTime      @default(now()) @map("created_at")
+  note                    String?                 @db.Text
+  items                   OrderItem[]
+  payosUnmatchedPayments  PayosUnmatchedPayment[]
+  createdAt               DateTime                @default(now()) @map("created_at")
   updatedAt       DateTime      @updatedAt @map("updated_at")
 
   @@index([branchId, status])
@@ -394,4 +407,30 @@ model NearExpiryDiscountRule {
   @@unique([branchId, hoursBeforeExpiry])
   @@index([branchId])
   @@map("near_expiry_discount_rules")
+}
+
+model PayosUnmatchedPayment {
+  id                  String               @id @default(uuid())
+  reference           String               @unique
+  paymentLinkId       String?              @map("payment_link_id")
+  orderCode           BigInt?              @map("order_code")
+  amount              Int
+  currency            String?              @default("VND")
+  description         String?
+  accountNumber       String?              @map("account_number")
+  transactionDateTime String?              @map("transaction_date_time")
+  reason              String
+  status              PayosUnmatchedStatus @default(UNMATCHED)
+  assignedOrderId     String?              @map("assigned_order_id")
+  assignedOrder       Order?               @relation(fields: [assignedOrderId], references: [id], onDelete: SetNull)
+  resolvedById        String?              @map("resolved_by_id")
+  resolvedBy          User?                @relation("ResolvedPayosUnmatchedPayments", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolvedAt          DateTime?            @map("resolved_at")
+  rawPayload          Json?                @map("raw_payload")
+  createdAt           DateTime             @default(now()) @map("created_at")
+  updatedAt           DateTime             @updatedAt @map("updated_at")
+
+  @@index([status, createdAt])
+  @@index([orderCode])
+  @@map("payos_unmatched_payments")
 }
