@@ -746,10 +746,6 @@ export class OrdersService {
       }
       // BẮT BUỘC lọc cứng đúng chi nhánh của quản lý / nhân viên
       baseWhere.branchId = userBranchId;
-      // STAFF chỉ thấy đơn POS do chính mình bán
-      if (userRole === Role.STAFF && userId) {
-        baseWhere.staffId = userId;
-      }
     } else if (query.unassignedOnly) {
       baseWhere.branchId = null;
     } else if (
@@ -983,15 +979,6 @@ export class OrdersService {
           'Bạn chỉ có quyền xem đơn hàng thuộc chi nhánh của mình',
         );
       }
-      if (
-        userRole === Role.STAFF &&
-        order.staffId !== null &&
-        order.staffId !== userId
-      ) {
-        throw new ForbiddenException(
-          'Nhân viên không có quyền xem đơn POS của nhân viên khác',
-        );
-      }
     }
 
     if (
@@ -1195,24 +1182,6 @@ export class OrdersService {
         throw new ForbiddenException(
           'Bạn chỉ có quyền thao tác đơn hàng thuộc chi nhánh của mình',
         );
-      }
-      if (!order.staffId) {
-        throw new ForbiddenException(
-          'Nhân viên chi nhánh không có quyền thay đổi trạng thái đơn đặt online',
-        );
-      }
-      if (order.staffId !== userId) {
-        throw new ForbiddenException(
-          'Nhân viên không có quyền sửa hoặc hủy đơn POS của nhân viên khác',
-        );
-      }
-      if (dto.status !== OrderStatus.CANCELLED) {
-        throw new ForbiddenException(
-          'Nhân viên chỉ có quyền hủy đơn POS do chính mình tạo',
-        );
-      }
-      if (order.status === OrderStatus.CANCELLED) {
-        throw new BadRequestException('Đơn POS này đã được hủy trước đó');
       }
     } else if (userRole === Role.BRANCH_MANAGER) {
       if (!userBranchId) {
