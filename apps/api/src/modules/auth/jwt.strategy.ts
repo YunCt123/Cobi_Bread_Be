@@ -1,7 +1,12 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { Role } from '@prisma/client';
+import { PrismaService } from '../../prisma/prisma.service.js';
 
 export interface JwtPayload {
   sub: string;
@@ -13,11 +18,12 @@ export interface JwtPayload {
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
-  constructor() {
+  constructor(private readonly prisma: PrismaService) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: process.env.JWT_SECRET || 'cobi_bread_super_secret_jwt_key_2025',
+      secretOrKey:
+        process.env.JWT_SECRET || 'cobi_bread_super_secret_jwt_key_2025',
     });
   }
 
@@ -25,12 +31,35 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (!payload || !payload.sub) {
       throw new UnauthorizedException('Token không hợp lệ');
     }
+
+    const user = await this.prisma.user.findUnique({
+      where: { id: payload.sub },
+      select: {
+        id: true,
+        email: true,
+        role: true,
+        branchId: true,
+        isActive: true,
+        mustChangePassword: true,
+      },
+    });
+
+    if (!user) {
+      throw new UnauthorizedException('Tài khoản không tồn tại hoặc token không hợp lệ');
+    }
+
+    if (user.isActive === false) {
+      throw new ForbiddenException(
+        'Tài khoản của bạn đã bị khóa. Vui lòng liên hệ quản trị viên.',
+      );
+    }
+
     return {
-      userId: payload.sub,
-      email: payload.email,
-      role: payload.role,
-      branchId: payload.branchId ?? null,
-      mustChangePassword: Boolean(payload.mustChangePassword),
+      userId: user.id,
+      email: user.email,
+      role: user.role,
+      branchId: user.branchId ?? null,
+      mustChangePassword: Boolean(user.mustChangePassword),
     };
   }
 }
