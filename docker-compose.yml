@@ -20,7 +20,7 @@ services:
       - "8080:8080"
 
   n8n:
-    image: n8nio/n8n:latest
+    image: n8nio/n8n:2.50.9
     container_name: cobi_n8n
     restart: always
     ports:
