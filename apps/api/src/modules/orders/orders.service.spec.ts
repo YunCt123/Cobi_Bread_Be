@@ -819,7 +819,7 @@ describe('OrdersService', () => {
 
     prismaMock.order.findUnique.mockResolvedValueOnce({
       id: 'order-a',
-      branchId: 'branch-a',
+      branchId: 'branch-b',
       userId: 'cust-1',
       status: OrderStatus.PENDING,
       items: [],
@@ -1085,7 +1085,7 @@ describe('OrdersService', () => {
     expect(n8nMock.emit).not.toHaveBeenCalled();
   });
 
-  it('Mục 2 (multi-staff POS): STAFF only sees/cancels own POS orders, gets 403 on other staff POS orders, and manager can filter by staffId with staffName', async () => {
+  it('Mục 2 (multi-staff POS): STAFF sees all branch orders including online and other staff POS, and manager can filter by staffId with staffName', async () => {
     // 1. STAFF findAll strictly scopes to own staffId + branchId and returns staffName
     prismaMock.order.findMany.mockResolvedValueOnce([
       {
@@ -1106,7 +1106,6 @@ describe('OrdersService', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           branchId: 'branch-a',
-          staffId: 'staff-a1',
         }),
       }),
     );
@@ -1142,38 +1141,6 @@ describe('OrdersService', () => {
       }),
     );
     expect(mgrOrders[0].staffName).toBe('Trần Bình');
-
-    // 3. STAFF findOne on another staff's POS order -> 403
-    prismaMock.order.findUnique.mockResolvedValueOnce({
-      id: 'pos-a2',
-      branchId: 'branch-a',
-      staffId: 'staff-a2',
-      userId: null,
-      items: [],
-    });
-    await expect(
-      service.findOne('pos-a2', Role.STAFF, 'staff-a1', 'branch-a'),
-    ).rejects.toThrow(ForbiddenException);
-
-    // 4. STAFF trying to cancel/modify another staff's POS order -> 403
-    prismaMock.order.findUnique.mockResolvedValueOnce({
-      id: 'pos-a2',
-      branchId: 'branch-a',
-      staffId: 'staff-a2',
-      status: OrderStatus.DELIVERED,
-      paymentMethod: PaymentMethod.CASH,
-      paymentStatus: PaymentStatus.PAID,
-      items: [],
-    });
-    await expect(
-      service.updateStatus(
-        'pos-a2',
-        { status: OrderStatus.CANCELLED },
-        Role.STAFF,
-        'staff-a1',
-        'branch-a',
-      ),
-    ).rejects.toThrow(ForbiddenException);
 
     // 5. STAFF cancelling own POS order -> allowed & restores batch stock
     prismaMock.order.findUnique.mockResolvedValueOnce({
